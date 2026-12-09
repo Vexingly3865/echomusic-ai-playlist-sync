@@ -114,6 +114,23 @@ export function createMainPage(ctx, service, { openSettings }) {
         }
       };
 
+      const handleDeleteGhostHeart = async (item) => {
+        reclassifyingKey.value = item.trackKey;
+        try {
+          await service.removeGhostLikedTrack(item.track);
+          if (snapshot.value) {
+            snapshot.value.predictions = snapshot.value.predictions.filter(
+              (p) => p.trackKey !== item.trackKey
+            );
+          }
+          ctx.toast.success(`已从云端『我喜欢』彻底移除《${item.feature.title}》`);
+        } catch (err) {
+          ctx.toast.danger(`云端取消红心失败：${err?.message || String(err)}`);
+        } finally {
+          reclassifyingKey.value = '';
+        }
+      };
+
       const pendingActionCounts = computed(() => {
         if (!snapshot.value) return { removals: 0, addEntries: 0, ignores: 0 };
         const removals = snapshot.value.diff.circuitBreaker.tripped
@@ -405,12 +422,25 @@ export function createMainPage(ctx, service, { openSettings }) {
                             h('div', { class: 'aips-track-title-row' }, [
                               h('strong', { class: 'aips-track-name' }, f.title || item.track.name),
                               h('span', { class: 'aips-text-xs aips-muted' }, f.artistText),
-                              h('span', { class: 'aips-badge' }, sourceBadgeLabel(item.source)),
+                              item.localUnhearted
+                                ? h('span', { class: 'aips-badge aips-badge-danger' }, '本地已取消红心（云端残留）')
+                                : h('span', { class: 'aips-badge' }, sourceBadgeLabel(item.source)),
                               ...f.versionTags.map((vt) => h('span', { class: 'aips-badge aips-badge-warn' }, vt)),
                             ]),
                             h('div', { class: 'aips-text-xs aips-reason aips-mt-4' }, (item.reasons || []).join('；')),
                           ]),
                           h('div', { class: 'aips-row-gap aips-shrink-0' }, [
+                            item.localUnhearted
+                              ? h(
+                                  'button',
+                                  {
+                                    class: 'aips-btn aips-btn-xs aips-btn-danger',
+                                    disabled: reclassifyingKey.value === item.trackKey,
+                                    onClick: () => handleDeleteGhostHeart(item),
+                                  },
+                                  reclassifyingKey.value === item.trackKey ? '删除中...' : '同步删除云端红心'
+                                )
+                              : null,
                             h(
                               'button',
                               {

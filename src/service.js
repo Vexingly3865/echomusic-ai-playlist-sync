@@ -162,8 +162,36 @@ export class AiPlaylistSyncService {
       });
     }
 
-    // 把低置信度 / 需人工确认曲目置顶排序
+    // 检测 EchoMusic 宿主「刚点红心立刻取消导致本地变灰但云端残留」的残留曲目
+    const playlistStore = this.ctx.stores?.playlist;
+    const canCheckLocalFav =
+      Boolean(playlistStore?.favoritesLoaded) && typeof playlistStore?.isFavoriteSong === 'function';
+
+    for (const item of classifyResult.predictions) {
+      let localUnhearted = false;
+      if (canCheckLocalFav) {
+        try {
+          const isFavLocally = playlistStore.isFavoriteSong({
+            mixSongId: item.track.mixId,
+            hash: item.track.hash,
+            id: item.track.mixId || item.track.hash,
+          });
+          if (!isFavLocally) localUnhearted = true;
+        } catch {
+          // ignore
+        }
+      }
+      item.localUnhearted = localUnhearted;
+      if (localUnhearted) {
+        item.skipped = true;
+        item.needsReview = true;
+        item.reasons = ['检测到本地已取消红心，但 EchoMusic 未能从云端删净（已默认跳过，可点右侧同步删除云端红心）'];
+      }
+    }
+
+    // 把云端残留 / 低置信度曲目置顶排序
     classifyResult.predictions.sort((a, b) => {
+      if (a.localUnhearted !== b.localUnhearted) return a.localUnhearted ? -1 : 1;
       if (a.needsReview !== b.needsReview) return a.needsReview ? -1 : 1;
       return a.confidence - b.confidence;
     });
@@ -200,6 +228,32 @@ export class AiPlaylistSyncService {
       profiles: this.lastSnapshot.profiles,
       llmProfile,
     });
+  }
+
+  /**
+   * 使用真实云端 fileId 彻底从『我喜欢』删除云端残留红心曲目
+   */
+  async removeGhostLikedTrack(track) {
+    if (!this.lastSnapshot?.liked?.listId) throw new Error('请先执行扫描');
+    if (!track?.fileId) throw new Error('缺少有效的云端 fileId，无法删除');
+    const likedListId = this.lastSnapshot.liked.listId;
+    await this.kugou.deleteTracksRaw(likedListId, [track.fileId]);
+
+    // 同步清理当前预览快照和宿主内存状态
+    this.lastSnapshot.predictions = this.lastSnapshot.predictions.filter(
+      (p) => p.trackKey !== track.trackKey
+    );
+    this.lastSnapshot.liked.tracks = this.lastSnapshot.liked.tracks.filter(
+      (t) => String(t.fileId) !== String(track.fileId)
+    );
+    try {
+      this.ctx.stores?.playlist?.forgetPlaylistSongs?.(likedListId, [
+        { mixSongId: track.mixId, hash: track.hash, id: track.mixId || track.hash },
+      ]);
+    } catch {
+      // ignore
+    }
+    return { ok: true };
   }
 
   /**
