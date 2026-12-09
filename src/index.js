@@ -38,7 +38,7 @@ export async function activate(ctx) {
   ctx.ui.settings.define({
     id: 'settings',
     title: 'AI 分类歌单同步设置',
-    description: '配置云端/本机大模型、同步安全阈值与永久忽略清单（歌单维度与语义由大模型自动识别）',
+    description: '选择分类引擎模式并配置云端/本机大模型接口（其余安全与歌单规则全自动运行）',
     component: SettingsPanel,
   });
 

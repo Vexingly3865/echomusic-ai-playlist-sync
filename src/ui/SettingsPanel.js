@@ -299,7 +299,7 @@ export function createSettingsPanel(ctx, service) {
               ),
             ]),
 
-            // 2.3 连接信息（整齐两列）
+            // 2.3 连接信息（精简三项：方案名、Base URL、API Key）
             h('div', { class: 'aips-form-grid' }, [
               h('div', { class: 'aips-field' }, [
                 h('label', { class: 'aips-label' }, '方案名称'),
@@ -319,37 +319,26 @@ export function createSettingsPanel(ctx, service) {
                   onInput: (e) => (editingLlm.baseUrl = e.target.value),
                 }),
               ]),
-              h('div', { class: 'aips-field' }, [
-                h('label', { class: 'aips-label' }, 'API Key（本机 Ollama 可留空）'),
-                h('div', { class: 'aips-input-group' }, [
-                  h('input', {
-                    class: 'aips-input',
-                    type: showApiKey.value ? 'text' : 'password',
-                    placeholder: 'sk-...',
-                    value: editingLlm.apiKey,
-                    onInput: (e) => (editingLlm.apiKey = e.target.value),
-                  }),
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      class: 'aips-btn aips-btn-sm aips-shrink-0',
-                      onClick: () => (showApiKey.value = !showApiKey.value),
-                    },
-                    showApiKey.value ? '隐藏' : '显示'
-                  ),
-                ]),
-              ]),
-              h('div', { class: 'aips-field' }, [
-                h('label', { class: 'aips-label' }, '单批处理曲目数（1–40，默认 18）'),
+            ]),
+            h('div', { class: 'aips-field aips-mt-12' }, [
+              h('label', { class: 'aips-label' }, 'API Key（仅存本地 SQLite，本机 Ollama 可留空）'),
+              h('div', { class: 'aips-input-group' }, [
                 h('input', {
                   class: 'aips-input',
-                  type: 'number',
-                  min: 1,
-                  max: 40,
-                  value: settings.llmBatchSize,
-                  onInput: (e) => (settings.llmBatchSize = Number(e.target.value) || 18),
+                  type: showApiKey.value ? 'text' : 'password',
+                  placeholder: 'sk-...',
+                  value: editingLlm.apiKey,
+                  onInput: (e) => (editingLlm.apiKey = e.target.value),
                 }),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'aips-btn aips-btn-sm aips-shrink-0',
+                    onClick: () => (showApiKey.value = !showApiKey.value),
+                  },
+                  showApiKey.value ? '隐藏' : '显示'
+                ),
               ]),
             ]),
 
@@ -447,70 +436,14 @@ export function createSettingsPanel(ctx, service) {
             ]),
           ]),
 
-          // 3. 同步安全与基础参数
-          h('section', { class: 'aips-card' }, [
-            h('div', { class: 'aips-section-head' }, [
-              h('h3', { class: 'aips-title' }, '同步安全与高级参数'),
-            ]),
-            h('div', { class: 'aips-form-grid' }, [
-              h('div', { class: 'aips-field' }, [
-                h('label', { class: 'aips-label' }, 'AI 歌单名称前缀'),
-                h('input', { class: 'aips-input', value: settings.prefix, onInput: (e) => (settings.prefix = e.target.value) }),
-              ]),
-              h('div', { class: 'aips-field' }, [
-                h('label', { class: 'aips-label' }, '防误清空熔断阈值（0.05 ~ 0.8，默认 0.2）'),
-                h('input', {
-                  class: 'aips-input',
-                  type: 'number',
-                  step: '0.05',
-                  min: 0.05,
-                  max: 0.8,
-                  value: settings.circuitBreakerDropRatio,
-                  onInput: (e) => (settings.circuitBreakerDropRatio = Number(e.target.value) || 0.2),
-                }),
-              ]),
-              h('div', { class: 'aips-field' }, [
-                h('label', { class: 'aips-label' }, '本地引擎打分阈值（默认 0.42）'),
-                h('input', {
-                  class: 'aips-input',
-                  type: 'number',
-                  step: '0.02',
-                  min: 0.1,
-                  max: 0.9,
-                  value: settings.localThreshold,
-                  onInput: (e) => (settings.localThreshold = Number(e.target.value) || 0.42),
-                }),
-              ]),
-            ]),
-            h('div', { class: 'aips-stack aips-mt-12', style: 'gap: 8px;' }, [
-              h('label', { class: 'aips-checkbox-inline' }, [
-                h('input', {
-                  type: 'checkbox',
-                  checked: settings.autoProtectPinned !== false,
-                  onChange: (e) => (settings.autoProtectPinned = e.target.checked),
-                }),
-                '自动保护置顶代表曲顺序（防止新增头插挤掉年代歌单开头）',
-              ]),
-              h('label', { class: 'aips-checkbox-inline' }, [
-                h('input', {
-                  type: 'checkbox',
-                  checked: settings.fetchAlbumIntro !== false,
-                  onChange: (e) => (settings.fetchAlbumIntro = e.target.checked),
-                }),
-                '自动补齐新歌专辑简介（提升游戏/原声识别准确度）',
-              ]),
-            ]),
-          ]),
-
-          // 5. 永久忽略清单
-          h('section', { class: 'aips-card' }, [
-            h('div', { class: 'aips-section-head' }, [
-              h('h3', { class: 'aips-title' }, `永久忽略清单（${ignoredTracks.value.length} 首）`),
-              h('span', { class: 'aips-text-xs aips-muted' }, '仅保留在『我喜欢』中，扫描时不再提醒归类'),
-            ]),
-            ignoredTracks.value.length === 0
-              ? h('p', { class: 'aips-muted aips-text-sm', style: 'margin: 0;' }, '暂无永久忽略歌曲。')
-              : h(
+          // 3. 永久忽略清单（仅当存在忽略曲目时展示，平时零干扰）
+          ignoredTracks.value.length > 0
+            ? h('section', { class: 'aips-card' }, [
+                h('div', { class: 'aips-section-head' }, [
+                  h('h3', { class: 'aips-title' }, `永久忽略清单（${ignoredTracks.value.length} 首）`),
+                  h('span', { class: 'aips-text-xs aips-muted' }, '仅保留在『我喜欢』中，整理时自动跳过'),
+                ]),
+                h(
                   'div',
                   { class: 'aips-stack', style: 'gap: 6px;' },
                   ignoredTracks.value.map((item) =>
@@ -520,7 +453,8 @@ export function createSettingsPanel(ctx, service) {
                     ])
                   )
                 ),
-          ]),
+              ])
+            : null,
         ]);
       };
     },
