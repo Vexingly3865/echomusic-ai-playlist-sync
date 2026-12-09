@@ -149,3 +149,53 @@ test('远端模型列表 URL 拼接与多格式解析（OpenAI / Gemini / Ollama
   });
   assert.deepEqual(fetched.models, ['deepseek-chat', 'deepseek-reasoner']);
 });
+
+test('chatCompletion 自动兼容 max_completion_tokens 与 temperature 参数限制', async () => {
+  const seenPayloads = [];
+  const mockCtx = {
+    net: {
+      request: async (opts) => {
+        const body = JSON.parse(opts.body);
+        seenPayloads.push(body);
+        if ('max_tokens' in body) {
+          return {
+            status: 400,
+            data: JSON.stringify({
+              error: { message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead." },
+            }),
+          };
+        }
+        if ('temperature' in body) {
+          return {
+            status: 400,
+            data: JSON.stringify({
+              error: { message: "Unsupported value: 'temperature' does not support 0.2 with this model." },
+            }),
+          };
+        }
+        return {
+          status: 200,
+          data: JSON.stringify({
+            model: body.model,
+            choices: [{ message: { content: '{"ok":true}' } }],
+          }),
+        };
+      },
+    },
+  };
+
+  const client = new LlmClient(mockCtx);
+  const res = await client.testConnection({
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-test',
+    model: 'custom-reasoning-model',
+    temperature: 0.2,
+    maxTokens: 2048,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(seenPayloads.length, 3);
+  assert.equal('max_tokens' in seenPayloads[2], false);
+  assert.equal(seenPayloads[2].max_completion_tokens, 2048);
+  assert.equal('temperature' in seenPayloads[2], false);
+});

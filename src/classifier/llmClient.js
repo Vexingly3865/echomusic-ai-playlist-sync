@@ -171,15 +171,21 @@ export class LlmClient {
       headers.Authorization = `Bearer ${profile.apiKey}`;
     }
 
+    const isReasoningStyleModel = /(?:^|\/|-)(?:o1|o3|o4|gpt-5)(?:$|-|\.)/i.test(String(profile.model).trim());
+    const tokenLimit = Number(profile.maxTokens || 4096);
     const payload = {
       model: profile.model,
       messages,
-      temperature: Number.isFinite(Number(profile.temperature)) ? Number(profile.temperature) : 0.2,
-      max_tokens: Number(profile.maxTokens || 4096),
+      ...(isReasoningStyleModel
+        ? { max_completion_tokens: tokenLimit }
+        : {
+            temperature: Number.isFinite(Number(profile.temperature)) ? Number(profile.temperature) : 0.2,
+            max_tokens: tokenLimit,
+          }),
     };
 
     let lastError = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 4; attempt++) {
       if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
       try {
         const res = await this._postJson(url, headers, payload, Number(profile.timeoutMs || 60000), signal);
@@ -191,7 +197,26 @@ export class LlmClient {
           } catch {
             if (res.text) errMsg += `: ${res.text.slice(0, 160)}`;
           }
-          // 401/403/404 直接抛出，不无意义重试
+
+          // 参数自适应兼容：部分新模型不支持 max_tokens 或非默认 temperature，自动调整参数重试
+          if (res.status === 400) {
+            let adapted = false;
+            if (/max_completion_tokens|max_tokens/i.test(errMsg) && 'max_tokens' in payload) {
+              payload.max_completion_tokens = payload.max_tokens;
+              delete payload.max_tokens;
+              adapted = true;
+            } else if (/max_completion_tokens/i.test(errMsg) && 'max_completion_tokens' in payload) {
+              delete payload.max_completion_tokens;
+              adapted = true;
+            }
+            if (/temperature/i.test(errMsg) && 'temperature' in payload) {
+              delete payload.temperature;
+              adapted = true;
+            }
+            if (adapted) continue;
+          }
+
+          // 401/403/404/未自适应的 400 直接抛出，不无意义重试
           if ([400, 401, 403, 404].includes(res.status)) {
             throw new Error(`大模型接口返回错误（${errMsg}）`);
           }
@@ -211,7 +236,7 @@ export class LlmClient {
       } catch (err) {
         if (err?.name === 'AbortError') throw err;
         lastError = err;
-        if (/400|401|403|404/.test(String(err?.message || ''))) throw err;
+        if (/大模型接口返回错误/.test(String(err?.message || ''))) throw err;
       }
     }
     throw lastError || new Error('大模型调用失败');
