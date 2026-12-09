@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildPinRestoreOrder, verifyRelativeOrderPreserved } from '../src/kugou/order.js';
 import { detectDuplicateTracks } from '../src/toolbox/dedup.js';
-import { planInboxPrune, planHeartBackfill } from '../src/toolbox/inboxSync.js';
 import { normalizeRemoteTrack } from '../src/kugou/client.js';
 
 function t(id, name, extra = {}) {
@@ -60,24 +59,4 @@ test('三层重复歌曲检测：同录音编号、同歌手同名、同曲不�
   assert.equal(rep.tier2Groups.length, 1);
   assert.equal(rep.tier3Groups.length, 2);
   assert.equal(rep.totalGroups, 4);
-});
-
-test('待听池移出已红心 & 其余自建歌单补点红心计划', () => {
-  const a = t(1, '歌手A - 歌1');
-  const b = t(2, '歌手B - 歌2');
-  const c = t(3, '歌手C - 歌3');
-  const d = t(4, '歌手D - 歌4');
-
-  const liked = [a, b];
-  const inbox = { listId: '50', name: '待听池歌单', tracks: [a, c] };
-  const other = { listId: '60', name: '随机听', tracks: [b, d] };
-
-  const prune = planInboxPrune(inbox, liked);
-  assert.equal(prune.toRemove.length, 1);
-  assert.equal(prune.toRemove[0].fileId, 1);
-  assert.equal(prune.remainingCount, 1);
-
-  const backfill = planHeartBackfill([inbox, other], liked, '待听池歌单');
-  assert.equal(backfill.toAdd.length, 1);
-  assert.equal(backfill.toAdd[0].track.fileId, 4);
 });

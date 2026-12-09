@@ -17,7 +17,6 @@ export const DEFAULT_SETTINGS = {
   fetchLyrics: false,
   autoProtectPinned: true,
   defaultPinCountForEra: 3,
-  inboxPlaylistName: '',
   activeLlmProfileId: 'default-openai',
 };
 

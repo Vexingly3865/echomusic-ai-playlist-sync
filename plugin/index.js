@@ -33,7 +33,6 @@ const DEFAULT_SETTINGS = {
   fetchLyrics: false,
   autoProtectPinned: true,
   defaultPinCountForEra: 3,
-  inboxPlaylistName: '',
   activeLlmProfileId: 'default-openai',
 };
 
@@ -3613,175 +3612,6 @@ __exports.detectDuplicateTracks = detectDuplicateTracks;
 
 });
 
-__define("./toolbox/inboxSync.js", (__require, __exports) => {
-const { buildMatchKeySet, hasTrackMatch } = __require("./kugou/diff.js");
-const { safeAddTracksToPlaylist } = __require("./sync/runner.js");
-const { randomJitter, sleepAbortable } = __require("./kugou/client.js");
-
-function normName(name) {
-  return String(name || '').normalize('NFKC').trim().toLowerCase();
-}
-
-/**
- * 扫描待听池歌单中已点红心的曲目（准备移出待听池、保留红心）
- */
-function planInboxPrune(inboxPlaylist, likedTracks) {
-  if (!inboxPlaylist) {
-    return { found: false, inboxName: '', toRemove: [], remainingCount: 0 };
-  }
-  const likedSet = buildMatchKeySet(likedTracks);
-  const toRemove = [];
-  let remainingCount = 0;
-  for (const t of inboxPlaylist.tracks || []) {
-    if (hasTrackMatch(t, likedSet)) {
-      toRemove.push({
-        fileId: t.fileId,
-        track: t,
-        selected: true,
-      });
-    } else {
-      remainingCount++;
-    }
-  }
-  return {
-    found: true,
-    listId: inboxPlaylist.listId,
-    inboxName: inboxPlaylist.name,
-    totalCount: (inboxPlaylist.tracks || []).length,
-    toRemove,
-    remainingCount,
-  };
-}
-
-/**
- * 扫描除待听池外的所有自建歌单中未点红心的歌曲（准备去重补点红心）
- */
-function planHeartBackfill(ownedOtherPlaylists, likedTracks, inboxPlaylistName = '') {
-  const excludedNorm = normName(inboxPlaylistName);
-  const existingLikedSet = buildMatchKeySet(likedTracks);
-  const projectedSet = new Set(existingLikedSet);
-  const toAdd = [];
-  const perPlaylistStats = [];
-
-  for (const pl of ownedOtherPlaylists || []) {
-    if (excludedNorm && normName(pl.name) === excludedNorm) continue;
-    let addedHere = 0;
-    for (const t of pl.tracks || []) {
-      if (hasTrackMatch(t, projectedSet)) continue;
-      toAdd.push({
-        sourcePlaylist: pl.name,
-        track: t,
-        selected: true,
-      });
-      for (const k of buildMatchKeySet([t])) projectedSet.add(k);
-      addedHere++;
-    }
-    perPlaylistStats.push({
-      listId: pl.listId,
-      name: pl.name,
-      total: (pl.tracks || []).length,
-      toHeartCount: addedHere,
-    });
-  }
-
-  return {
-    toAdd,
-    perPlaylistStats,
-  };
-}
-
-/**
- * 执行：从待听池移除已点红心的歌曲（红心保留）
- */
-async function executeInboxPrune({ ctx, kugouClient, listId, listName, items, settings }) {
-  const chosen = (items || []).filter((i) => i.selected);
-  if (chosen.length === 0) return { removed: 0 };
-
-  const taskHandle = ctx.tasks.register({
-    id: `ai-inbox-prune:${Date.now()}`,
-    title: `清理待听池『${listName}』`,
-    subtitle: `移出 ${chosen.length} 首已点红心曲目（保留红心）`,
-    status: 'running',
-    progress: 0,
-    retention: 'action-required',
-    actions: [{ id: 'abort', label: '中止', variant: 'ghost', onClick: () => taskHandle.cancel() }],
-  });
-
-  const signal = taskHandle.signal;
-  let removed = 0;
-  try {
-    for (let i = 0; i < chosen.length; i += 40) {
-      if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
-      const chunk = chosen.slice(i, i + 40);
-      await kugouClient.deleteTracksRaw(listId, chunk.map((c) => c.fileId), signal);
-      removed += chunk.length;
-      taskHandle.update({
-        progress: Math.round((removed / chosen.length) * 100),
-        subtitle: `已移出 ${removed}/${chosen.length}`,
-      });
-      if (i + 40 < chosen.length) {
-        await sleepAbortable(randomJitter(settings.throttleMinMs ?? 300, settings.throttleMaxMs ?? 600), signal);
-      }
-    }
-    taskHandle.finish('completed', { progress: 100, subtitle: `已从『${listName}』移出 ${removed} 首，红心全部保留` });
-    return { removed };
-  } catch (err) {
-    taskHandle.finish(signal.aborted ? 'aborted' : 'error', { subtitle: err?.message || String(err) });
-    throw err;
-  }
-}
-
-/**
- * 执行：把其余自建歌单中未点红心的歌曲补加入『我喜欢』
- */
-async function executeHeartBackfill({ ctx, kugouClient, likedListId, items, settings }) {
-  const chosen = (items || []).filter((i) => i.selected).map((i) => i.track);
-  if (chosen.length === 0) return { added: 0, failed: [] };
-
-  const taskHandle = ctx.tasks.register({
-    id: `ai-heart-backfill:${Date.now()}`,
-    title: '自建歌单补点红心',
-    subtitle: `准备为 ${chosen.length} 首歌曲加入『我喜欢』`,
-    status: 'running',
-    progress: 0,
-    retention: 'action-required',
-    actions: [{ id: 'abort', label: '中止', variant: 'ghost', onClick: () => taskHandle.cancel() }],
-  });
-
-  try {
-    const res = await safeAddTracksToPlaylist({
-      kugouClient,
-      listId: likedListId,
-      listName: '我喜欢',
-      tracksToAdd: chosen,
-      likedKeySet: null,
-      settings,
-      signal: taskHandle.signal,
-      onBatchProgress: ({ addedSoFar, total }) => {
-        taskHandle.update({
-          progress: Math.round((addedSoFar / Math.max(1, total)) * 100),
-          subtitle: `已补点红心 ${addedSoFar}/${total}`,
-        });
-      },
-    });
-    taskHandle.finish('completed', {
-      progress: 100,
-      subtitle: `已补点红心 ${res.succeeded.length} 首${res.failed.length ? `（失败 ${res.failed.length} 首）` : ''}`,
-    });
-    return { added: res.succeeded.length, failed: res.failed };
-  } catch (err) {
-    taskHandle.finish(taskHandle.signal.aborted ? 'aborted' : 'error', { subtitle: err?.message || String(err) });
-    throw err;
-  }
-}
-
-__exports.planInboxPrune = planInboxPrune;
-__exports.planHeartBackfill = planHeartBackfill;
-__exports.executeInboxPrune = executeInboxPrune;
-__exports.executeHeartBackfill = executeHeartBackfill;
-
-});
-
 __define("./service.js", (__require, __exports) => {
 const { DEFAULT_LLM_PROFILE } = __require("./constants.js");
 const { PluginDatabase } = __require("./storage/db.js");
@@ -3793,7 +3623,6 @@ const { ClassificationOrchestrator } = __require("./classifier/index.js");
 const { LlmClient } = __require("./classifier/llmClient.js");
 const { executeSyncPlan, rollbackSyncRun } = __require("./sync/runner.js");
 const { detectDuplicateTracks } = __require("./toolbox/dedup.js");
-const { executeHeartBackfill, executeInboxPrune, planHeartBackfill, planInboxPrune } = __require("./toolbox/inboxSync.js");
 
 class AiPlaylistSyncService {
   constructor(ctx) {
@@ -4249,61 +4078,6 @@ class AiPlaylistSyncService {
     return detectDuplicateTracks(likedTracks, audioMetaMap);
   }
 
-  async scanInboxAndHeartBackfill(onStatus = null) {
-    const settings = await this.db.getSettings();
-    const userId = await this.kugou.getCurrentUserId();
-    const catalog = await this.kugou.getAllUserPlaylists();
-    const { liked, aiPlaylists, otherOwned } = this.kugou.classifyOwnedPlaylists(catalog, userId, settings.prefix);
-
-    if (onStatus) onStatus('正在读取『我喜欢』与全部自建歌单...');
-    const likedData = await this.kugou.readPlaylistTracks(liked.listId, liked.name);
-    const allNonLiked = [...otherOwned, ...aiPlaylists];
-    const loadedOthers = [];
-    for (let i = 0; i < allNonLiked.length; i++) {
-      const p = allNonLiked[i];
-      if (onStatus) onStatus(`读取自建歌单 (${i + 1}/${allNonLiked.length})：${p.name}...`);
-      const snap = await this.kugou.readPlaylistTracks(p.listId, p.name);
-      loadedOthers.push({ ...p, tracks: snap.tracks });
-    }
-
-    const inboxNorm = String(settings.inboxPlaylistName || '').normalize('NFKC').trim().toLowerCase();
-    const inboxPl = inboxNorm
-      ? loadedOthers.find((p) => p.name.normalize('NFKC').trim().toLowerCase() === inboxNorm) || null
-      : null;
-
-    const inboxPlan = planInboxPrune(inboxPl, likedData.tracks);
-    const heartBackfillPlan = planHeartBackfill(loadedOthers, likedData.tracks, settings.inboxPlaylistName);
-    return {
-      likedListId: liked.listId,
-      likedCount: likedData.tracks.length,
-      inboxPlan,
-      heartBackfillPlan,
-    };
-  }
-
-  async runInboxPrune(inboxPlan) {
-    const settings = await this.db.getSettings();
-    return executeInboxPrune({
-      ctx: this.ctx,
-      kugouClient: this.kugou,
-      listId: inboxPlan.listId,
-      listName: inboxPlan.inboxName,
-      items: inboxPlan.toRemove,
-      settings,
-    });
-  }
-
-  async runHeartBackfill(likedListId, items) {
-    const settings = await this.db.getSettings();
-    return executeHeartBackfill({
-      ctx: this.ctx,
-      kugouClient: this.kugou,
-      likedListId,
-      items,
-      settings,
-    });
-  }
-
   async rollbackRun(runId) {
     const settings = await this.db.getSettings();
     return rollbackSyncRun({
@@ -4345,7 +4119,7 @@ function createMainPage(ctx, service, { openSettings }) {
     setup() {
       // 主视图默认极简「一键整理」，低频能力收进「更多工具」
       const viewMode = ref('home'); // 'home' | 'tools'
-      const activeTool = ref('history'); // 'history' | 'backfill' | 'dedup' | 'inbox'
+      const activeTool = ref('history'); // 'history' | 'backfill' | 'dedup'
 
       const busy = ref(false);
       const statusText = ref('');
@@ -4363,7 +4137,6 @@ function createMainPage(ctx, service, { openSettings }) {
       const backfillUseLlm = ref(false);
       const backfillResult = ref(null);
       const dupReport = ref(null);
-      const inboxState = ref(null);
       const toolboxBusy = ref(false);
 
       const loadInitial = async () => {
@@ -4656,51 +4429,6 @@ function createMainPage(ctx, service, { openSettings }) {
         } finally {
           toolboxBusy.value = false;
           statusText.value = '';
-        }
-      };
-
-      const handleScanInbox = async () => {
-        toolboxBusy.value = true;
-        statusText.value = '正在扫描待听池与自建歌单...';
-        try {
-          inboxState.value = await service.scanInboxAndHeartBackfill((msg) => (statusText.value = msg));
-          ctx.toast.success('扫描完成');
-        } catch (err) {
-          ctx.toast.danger(`扫描失败：${err?.message || String(err)}`);
-        } finally {
-          toolboxBusy.value = false;
-          statusText.value = '';
-        }
-      };
-
-      const handleExecInboxPrune = async () => {
-        if (!inboxState.value?.inboxPlan?.found) return;
-        toolboxBusy.value = true;
-        try {
-          const res = await service.runInboxPrune(inboxState.value.inboxPlan);
-          ctx.toast.success(`已从待听池移出 ${res.removed} 首已红心曲目（红心保留）`);
-          await handleScanInbox();
-        } catch (err) {
-          ctx.toast.danger(err?.message || String(err));
-        } finally {
-          toolboxBusy.value = false;
-        }
-      };
-
-      const handleExecHeartBackfill = async () => {
-        if (!inboxState.value) return;
-        toolboxBusy.value = true;
-        try {
-          const res = await service.runHeartBackfill(
-            inboxState.value.likedListId,
-            inboxState.value.heartBackfillPlan.toAdd
-          );
-          ctx.toast.success(`已为 ${res.added} 首歌曲补点红心`);
-          await handleScanInbox();
-        } catch (err) {
-          ctx.toast.danger(err?.message || String(err));
-        } finally {
-          toolboxBusy.value = false;
         }
       };
 
@@ -5015,7 +4743,6 @@ function createMainPage(ctx, service, { openSettings }) {
             ...[
               { id: 'history', label: '整理记录与撤销' },
               { id: 'dedup', label: '重复歌曲体检' },
-              { id: 'inbox', label: '待听池与补红心' },
               { id: 'backfill', label: '新建歌单与回填' },
             ].map((t) =>
               h(
@@ -5108,33 +4835,6 @@ function createMainPage(ctx, service, { openSettings }) {
                               ),
                             ])
                       ),
-                    ]),
-              ])
-            : null,
-
-          activeTool.value === 'inbox'
-            ? h('section', { class: 'aips-card' }, [
-                h('div', { class: 'aips-card-header' }, [
-                  h('h3', { class: 'aips-title' }, '待听池清理 & 自建歌单补点红心'),
-                  h('button', { class: 'aips-btn aips-btn-sm aips-btn-primary', disabled: toolboxBusy.value, onClick: handleScanInbox }, toolboxBusy.value ? '扫描中...' : '扫描歌单'),
-                ]),
-                !inboxState.value
-                  ? h('p', { class: 'aips-muted aips-text-sm' }, '从设置的待听池歌单中移出已点红心的曲目（红心保留），或将其他自建歌单未点红心的歌补进『我喜欢』。')
-                  : h('div', { class: 'aips-form-grid' }, [
-                      h('div', { class: 'aips-subcard' }, [
-                        h('strong', { class: 'aips-text-sm' }, `待听池：${inboxState.value.inboxPlan.inboxName || '未找到'}`),
-                        inboxState.value.inboxPlan.found
-                          ? h('div', { class: 'aips-mt-6' }, [
-                              h('p', { class: 'aips-text-xs aips-muted' }, `共 ${inboxState.value.inboxPlan.totalCount} 首，可移出 ${inboxState.value.inboxPlan.toRemove.length} 首已红心（红心保留）`),
-                              h('button', { class: 'aips-btn aips-btn-sm aips-btn-primary aips-mt-8', disabled: toolboxBusy.value || inboxState.value.inboxPlan.toRemove.length === 0, onClick: handleExecInboxPrune }, `移出 ${inboxState.value.inboxPlan.toRemove.length} 首`),
-                            ])
-                          : h('p', { class: 'aips-text-xs aips-muted aips-mt-6' }, '未找到该歌单，可在设置中修改名称。'),
-                      ]),
-                      h('div', { class: 'aips-subcard' }, [
-                        h('strong', { class: 'aips-text-sm' }, '其余自建歌单补点红心'),
-                        h('p', { class: 'aips-text-xs aips-muted aips-mt-6' }, `发现 ${inboxState.value.heartBackfillPlan.toAdd.length} 首尚未收藏进『我喜欢』的歌曲`),
-                        h('button', { class: 'aips-btn aips-btn-sm aips-btn-primary aips-mt-8', disabled: toolboxBusy.value || inboxState.value.heartBackfillPlan.toAdd.length === 0, onClick: handleExecHeartBackfill }, `补点红心 (${inboxState.value.heartBackfillPlan.toAdd.length})`),
-                      ]),
                     ]),
               ])
             : null,
@@ -5273,7 +4973,6 @@ function createSettingsPanel(ctx, service) {
         fetchAlbumIntro: true,
         autoProtectPinned: true,
         defaultPinCountForEra: 3,
-        inboxPlaylistName: '',
         activeLlmProfileId: 'default-openai',
       });
 
@@ -5790,15 +5489,6 @@ function createSettingsPanel(ctx, service) {
               h('div', { class: 'aips-field' }, [
                 h('label', { class: 'aips-label' }, 'AI 歌单名称前缀'),
                 h('input', { class: 'aips-input', value: settings.prefix, onInput: (e) => (settings.prefix = e.target.value) }),
-              ]),
-              h('div', { class: 'aips-field' }, [
-                h('label', { class: 'aips-label' }, '待听池歌单名（工具箱使用）'),
-                h('input', {
-                  class: 'aips-input',
-                  placeholder: '例如：待听歌单（留空则不启用待听池清理）',
-                  value: settings.inboxPlaylistName,
-                  onInput: (e) => (settings.inboxPlaylistName = e.target.value),
-                }),
               ]),
               h('div', { class: 'aips-field' }, [
                 h('label', { class: 'aips-label' }, '防误清空熔断阈值（0.05 ~ 0.8，默认 0.2）'),

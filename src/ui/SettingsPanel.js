@@ -31,7 +31,6 @@ export function createSettingsPanel(ctx, service) {
         fetchAlbumIntro: true,
         autoProtectPinned: true,
         defaultPinCountForEra: 3,
-        inboxPlaylistName: '',
         activeLlmProfileId: 'default-openai',
       });
 
@@ -548,15 +547,6 @@ export function createSettingsPanel(ctx, service) {
               h('div', { class: 'aips-field' }, [
                 h('label', { class: 'aips-label' }, 'AI 歌单名称前缀'),
                 h('input', { class: 'aips-input', value: settings.prefix, onInput: (e) => (settings.prefix = e.target.value) }),
-              ]),
-              h('div', { class: 'aips-field' }, [
-                h('label', { class: 'aips-label' }, '待听池歌单名（工具箱使用）'),
-                h('input', {
-                  class: 'aips-input',
-                  placeholder: '例如：待听歌单（留空则不启用待听池清理）',
-                  value: settings.inboxPlaylistName,
-                  onInput: (e) => (settings.inboxPlaylistName = e.target.value),
-                }),
               ]),
               h('div', { class: 'aips-field' }, [
                 h('label', { class: 'aips-label' }, '防误清空熔断阈值（0.05 ~ 0.8，默认 0.2）'),

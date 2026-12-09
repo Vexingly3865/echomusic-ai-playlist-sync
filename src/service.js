@@ -8,12 +8,6 @@ import { ClassificationOrchestrator } from './classifier/index.js';
 import { LlmClient } from './classifier/llmClient.js';
 import { executeSyncPlan, rollbackSyncRun } from './sync/runner.js';
 import { detectDuplicateTracks } from './toolbox/dedup.js';
-import {
-  executeHeartBackfill,
-  executeInboxPrune,
-  planHeartBackfill,
-  planInboxPrune,
-} from './toolbox/inboxSync.js';
 
 export class AiPlaylistSyncService {
   constructor(ctx) {
@@ -467,61 +461,6 @@ export class AiPlaylistSyncService {
       audioMetaMap = await this.kugou.fetchSongAudioMetaBatch(likedTracks.map((t) => t.mixId));
     }
     return detectDuplicateTracks(likedTracks, audioMetaMap);
-  }
-
-  async scanInboxAndHeartBackfill(onStatus = null) {
-    const settings = await this.db.getSettings();
-    const userId = await this.kugou.getCurrentUserId();
-    const catalog = await this.kugou.getAllUserPlaylists();
-    const { liked, aiPlaylists, otherOwned } = this.kugou.classifyOwnedPlaylists(catalog, userId, settings.prefix);
-
-    if (onStatus) onStatus('正在读取『我喜欢』与全部自建歌单...');
-    const likedData = await this.kugou.readPlaylistTracks(liked.listId, liked.name);
-    const allNonLiked = [...otherOwned, ...aiPlaylists];
-    const loadedOthers = [];
-    for (let i = 0; i < allNonLiked.length; i++) {
-      const p = allNonLiked[i];
-      if (onStatus) onStatus(`读取自建歌单 (${i + 1}/${allNonLiked.length})：${p.name}...`);
-      const snap = await this.kugou.readPlaylistTracks(p.listId, p.name);
-      loadedOthers.push({ ...p, tracks: snap.tracks });
-    }
-
-    const inboxNorm = String(settings.inboxPlaylistName || '').normalize('NFKC').trim().toLowerCase();
-    const inboxPl = inboxNorm
-      ? loadedOthers.find((p) => p.name.normalize('NFKC').trim().toLowerCase() === inboxNorm) || null
-      : null;
-
-    const inboxPlan = planInboxPrune(inboxPl, likedData.tracks);
-    const heartBackfillPlan = planHeartBackfill(loadedOthers, likedData.tracks, settings.inboxPlaylistName);
-    return {
-      likedListId: liked.listId,
-      likedCount: likedData.tracks.length,
-      inboxPlan,
-      heartBackfillPlan,
-    };
-  }
-
-  async runInboxPrune(inboxPlan) {
-    const settings = await this.db.getSettings();
-    return executeInboxPrune({
-      ctx: this.ctx,
-      kugouClient: this.kugou,
-      listId: inboxPlan.listId,
-      listName: inboxPlan.inboxName,
-      items: inboxPlan.toRemove,
-      settings,
-    });
-  }
-
-  async runHeartBackfill(likedListId, items) {
-    const settings = await this.db.getSettings();
-    return executeHeartBackfill({
-      ctx: this.ctx,
-      kugouClient: this.kugou,
-      likedListId,
-      items,
-      settings,
-    });
   }
 
   async rollbackRun(runId) {

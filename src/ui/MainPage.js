@@ -22,7 +22,7 @@ export function createMainPage(ctx, service, { openSettings }) {
     setup() {
       // 主视图默认极简「一键整理」，低频能力收进「更多工具」
       const viewMode = ref('home'); // 'home' | 'tools'
-      const activeTool = ref('history'); // 'history' | 'backfill' | 'dedup' | 'inbox'
+      const activeTool = ref('history'); // 'history' | 'backfill' | 'dedup'
 
       const busy = ref(false);
       const statusText = ref('');
@@ -40,7 +40,6 @@ export function createMainPage(ctx, service, { openSettings }) {
       const backfillUseLlm = ref(false);
       const backfillResult = ref(null);
       const dupReport = ref(null);
-      const inboxState = ref(null);
       const toolboxBusy = ref(false);
 
       const loadInitial = async () => {
@@ -333,51 +332,6 @@ export function createMainPage(ctx, service, { openSettings }) {
         } finally {
           toolboxBusy.value = false;
           statusText.value = '';
-        }
-      };
-
-      const handleScanInbox = async () => {
-        toolboxBusy.value = true;
-        statusText.value = '正在扫描待听池与自建歌单...';
-        try {
-          inboxState.value = await service.scanInboxAndHeartBackfill((msg) => (statusText.value = msg));
-          ctx.toast.success('扫描完成');
-        } catch (err) {
-          ctx.toast.danger(`扫描失败：${err?.message || String(err)}`);
-        } finally {
-          toolboxBusy.value = false;
-          statusText.value = '';
-        }
-      };
-
-      const handleExecInboxPrune = async () => {
-        if (!inboxState.value?.inboxPlan?.found) return;
-        toolboxBusy.value = true;
-        try {
-          const res = await service.runInboxPrune(inboxState.value.inboxPlan);
-          ctx.toast.success(`已从待听池移出 ${res.removed} 首已红心曲目（红心保留）`);
-          await handleScanInbox();
-        } catch (err) {
-          ctx.toast.danger(err?.message || String(err));
-        } finally {
-          toolboxBusy.value = false;
-        }
-      };
-
-      const handleExecHeartBackfill = async () => {
-        if (!inboxState.value) return;
-        toolboxBusy.value = true;
-        try {
-          const res = await service.runHeartBackfill(
-            inboxState.value.likedListId,
-            inboxState.value.heartBackfillPlan.toAdd
-          );
-          ctx.toast.success(`已为 ${res.added} 首歌曲补点红心`);
-          await handleScanInbox();
-        } catch (err) {
-          ctx.toast.danger(err?.message || String(err));
-        } finally {
-          toolboxBusy.value = false;
         }
       };
 
@@ -692,7 +646,6 @@ export function createMainPage(ctx, service, { openSettings }) {
             ...[
               { id: 'history', label: '整理记录与撤销' },
               { id: 'dedup', label: '重复歌曲体检' },
-              { id: 'inbox', label: '待听池与补红心' },
               { id: 'backfill', label: '新建歌单与回填' },
             ].map((t) =>
               h(
@@ -785,33 +738,6 @@ export function createMainPage(ctx, service, { openSettings }) {
                               ),
                             ])
                       ),
-                    ]),
-              ])
-            : null,
-
-          activeTool.value === 'inbox'
-            ? h('section', { class: 'aips-card' }, [
-                h('div', { class: 'aips-card-header' }, [
-                  h('h3', { class: 'aips-title' }, '待听池清理 & 自建歌单补点红心'),
-                  h('button', { class: 'aips-btn aips-btn-sm aips-btn-primary', disabled: toolboxBusy.value, onClick: handleScanInbox }, toolboxBusy.value ? '扫描中...' : '扫描歌单'),
-                ]),
-                !inboxState.value
-                  ? h('p', { class: 'aips-muted aips-text-sm' }, '从设置的待听池歌单中移出已点红心的曲目（红心保留），或将其他自建歌单未点红心的歌补进『我喜欢』。')
-                  : h('div', { class: 'aips-form-grid' }, [
-                      h('div', { class: 'aips-subcard' }, [
-                        h('strong', { class: 'aips-text-sm' }, `待听池：${inboxState.value.inboxPlan.inboxName || '未找到'}`),
-                        inboxState.value.inboxPlan.found
-                          ? h('div', { class: 'aips-mt-6' }, [
-                              h('p', { class: 'aips-text-xs aips-muted' }, `共 ${inboxState.value.inboxPlan.totalCount} 首，可移出 ${inboxState.value.inboxPlan.toRemove.length} 首已红心（红心保留）`),
-                              h('button', { class: 'aips-btn aips-btn-sm aips-btn-primary aips-mt-8', disabled: toolboxBusy.value || inboxState.value.inboxPlan.toRemove.length === 0, onClick: handleExecInboxPrune }, `移出 ${inboxState.value.inboxPlan.toRemove.length} 首`),
-                            ])
-                          : h('p', { class: 'aips-text-xs aips-muted aips-mt-6' }, '未找到该歌单，可在设置中修改名称。'),
-                      ]),
-                      h('div', { class: 'aips-subcard' }, [
-                        h('strong', { class: 'aips-text-sm' }, '其余自建歌单补点红心'),
-                        h('p', { class: 'aips-text-xs aips-muted aips-mt-6' }, `发现 ${inboxState.value.heartBackfillPlan.toAdd.length} 首尚未收藏进『我喜欢』的歌曲`),
-                        h('button', { class: 'aips-btn aips-btn-sm aips-btn-primary aips-mt-8', disabled: toolboxBusy.value || inboxState.value.heartBackfillPlan.toAdd.length === 0, onClick: handleExecHeartBackfill }, `补点红心 (${inboxState.value.heartBackfillPlan.toAdd.length})`),
-                      ]),
                     ]),
               ])
             : null,
