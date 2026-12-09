@@ -48,43 +48,12 @@ export function createMainPage(ctx, service, { openSettings }) {
 
       onMounted(loadInitial);
 
-      // ---------- 核心：一键整理 ----------
-      const handleOneClickOrganize = async () => {
-        busy.value = true;
-        previewOpen.value = false;
-        organizeReport.value = null;
-        statusText.value = '正在检查红心与歌单变化...';
-        try {
-          const s = await service.db.getSettings();
-          currentMode.value = s.classifierMode || 'cloud';
-          const res = await service.oneClickOrganize((msg) => {
-            statusText.value = msg;
-          });
-          snapshot.value = res.snapshot;
-          organizeReport.value = res;
-          historyRuns.value = await service.db.getSyncRuns(20);
-
-          if (res.status === 'noop') {
-            ctx.toast.success('歌单已是最新状态，无需整理');
-          } else if (res.status === 'blocked') {
-            ctx.toast.warning('触发防误清空安全保护，已暂停执行');
-          } else {
-            ctx.toast.success(`一键整理完成：清理 ${res.actualRemove} 条，新增 ${res.actualAdd} 条`);
-          }
-        } catch (err) {
-          ctx.toast.danger(`整理失败：${err?.message || String(err)}`);
-          historyRuns.value = await service.db.getSyncRuns(20);
-        } finally {
-          busy.value = false;
-          statusText.value = '';
-        }
-      };
-
-      // ---------- 可选：先预览再确认 ----------
+      // ---------- 核心：一键整理（扫描差异 → 展示预览 → 确认后后台执行） ----------
       const handleScanPreview = async () => {
         busy.value = true;
         organizeReport.value = null;
-        statusText.value = '正在只读扫描变更...';
+        previewOpen.value = false;
+        statusText.value = '正在扫描红心变化并智能分类...';
         try {
           const s = await service.db.getSettings();
           currentMode.value = s.classifierMode || 'cloud';
@@ -251,7 +220,7 @@ export function createMainPage(ctx, service, { openSettings }) {
             h(
               'p',
               { class: 'aips-hero-desc' },
-              '自动移出取消红心的歌，将新增红心归入场景 / 年代 / 独占歌单，并保护年代歌单开头顺序'
+              '自动扫描取消红心与新增红心并智能归类，预览确认后在后台安全同步，同时保护年代歌单开头顺序'
             ),
             h('div', { class: 'aips-hero-actions' }, [
               h(
@@ -259,18 +228,9 @@ export function createMainPage(ctx, service, { openSettings }) {
                 {
                   class: 'aips-btn aips-btn-primary aips-btn-hero',
                   disabled: busy.value,
-                  onClick: handleOneClickOrganize,
-                },
-                busy.value ? '正在整理中...' : '一键整理歌单'
-              ),
-              h(
-                'button',
-                {
-                  class: 'aips-btn aips-btn-hero-sub',
-                  disabled: busy.value,
                   onClick: handleScanPreview,
                 },
-                '先预览再确认'
+                busy.value ? '正在扫描与分类...' : '一键整理歌单'
               ),
             ]),
             statusText.value

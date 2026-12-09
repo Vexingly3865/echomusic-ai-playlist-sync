@@ -3632,89 +3632,6 @@ class AiPlaylistSyncService {
   }
 
   /**
-   * 一键整理：自动扫描差异 → 分类 →（若无熔断）直接后台执行同步 → 返回简洁战报（支持一键撤销）
-   */
-  async oneClickOrganize(onStatus = null, signal = null) {
-    const reportStatus = (msg) => {
-      if (onStatus) onStatus(msg);
-    };
-
-    const snap = await this.scanAndPreview(reportStatus, signal);
-
-    if (snap.diff.circuitBreaker.tripped) {
-      return {
-        status: 'blocked',
-        reason: snap.diff.circuitBreaker.reason,
-        snapshot: snap,
-      };
-    }
-
-    const removalCount = snap.diff.allRemovals.filter((r) => r.selected).length;
-    const activePredictions = snap.predictions.filter(
-      (p) => !p.skipped && !p.ignorePermanent && p.selectedListIds?.length > 0
-    );
-
-    if (removalCount === 0 && activePredictions.length === 0) {
-      return {
-        status: 'noop',
-        likedCount: snap.liked.tracks.length,
-        playlistCount: snap.aiPlaylists.length,
-        snapshot: snap,
-      };
-    }
-
-    reportStatus(`发现 ${removalCount} 条待清理、${activePredictions.length} 首待归类，正在后台同步...`);
-    const execRes = await this.runConfirmedSync();
-
-    // 生成像对话战报一样清晰的整理结果明细
-    const profileById = new Map(snap.profiles.map((p) => [String(p.listId), p]));
-    const addedDetails = activePredictions.map((item) => {
-      const existingIds = new Set(item.existingPlaylists.map((e) => String(e.listId)));
-      const newlyAdded = item.selectedListIds
-        .filter((id) => !existingIds.has(String(id)))
-        .map((id) => profileById.get(String(id)))
-        .filter(Boolean);
-      const sceneNames = newlyAdded.filter((p) => !p.isExclusive && (p.dimensionGroup || 'scene') === 'scene').map((p) => p.name);
-      const eraNames = newlyAdded.filter((p) => !p.isExclusive && p.dimensionGroup === 'era').map((p) => p.name);
-      const otherNames = newlyAdded
-        .filter((p) => p.isExclusive || !['scene', 'era'].includes(p.dimensionGroup || 'scene'))
-        .map((p) => p.name);
-      return {
-        trackKey: item.trackKey,
-        title: item.feature.title || item.track.name,
-        artist: item.feature.artistText || '',
-        sceneNames,
-        eraNames,
-        otherNames,
-        source: item.source,
-        reason: (item.reasons || [])[0] || '',
-      };
-    });
-
-    const removedDetails = snap.diff.allRemovals
-      .filter((r) => r.selected)
-      .map((r) => ({
-        name: r.track.name,
-        listName: r.listName,
-        reasonText: r.reasonText,
-      }));
-
-    return {
-      status: 'done',
-      runId: execRes.runId,
-      likedCount: snap.liked.tracks.length,
-      actualRemove: execRes.actualRemove,
-      actualAdd: execRes.actualAdd,
-      failedCount: (execRes.failedAdds || []).length,
-      addedDetails,
-      removedDetails,
-      warnings: snap.warnings || [],
-      finishedAt: Date.now(),
-      snapshot: snap,
-    };
-  }
-
-  /**
    * 确认并提交后台同步任务
    */
   async runConfirmedSync(onNavigateDetail = null) {
@@ -3849,43 +3766,12 @@ function createMainPage(ctx, service, { openSettings }) {
 
       onMounted(loadInitial);
 
-      // ---------- 核心：一键整理 ----------
-      const handleOneClickOrganize = async () => {
-        busy.value = true;
-        previewOpen.value = false;
-        organizeReport.value = null;
-        statusText.value = '正在检查红心与歌单变化...';
-        try {
-          const s = await service.db.getSettings();
-          currentMode.value = s.classifierMode || 'cloud';
-          const res = await service.oneClickOrganize((msg) => {
-            statusText.value = msg;
-          });
-          snapshot.value = res.snapshot;
-          organizeReport.value = res;
-          historyRuns.value = await service.db.getSyncRuns(20);
-
-          if (res.status === 'noop') {
-            ctx.toast.success('歌单已是最新状态，无需整理');
-          } else if (res.status === 'blocked') {
-            ctx.toast.warning('触发防误清空安全保护，已暂停执行');
-          } else {
-            ctx.toast.success(`一键整理完成：清理 ${res.actualRemove} 条，新增 ${res.actualAdd} 条`);
-          }
-        } catch (err) {
-          ctx.toast.danger(`整理失败：${err?.message || String(err)}`);
-          historyRuns.value = await service.db.getSyncRuns(20);
-        } finally {
-          busy.value = false;
-          statusText.value = '';
-        }
-      };
-
-      // ---------- 可选：先预览再确认 ----------
+      // ---------- 核心：一键整理（扫描差异 → 展示预览 → 确认后后台执行） ----------
       const handleScanPreview = async () => {
         busy.value = true;
         organizeReport.value = null;
-        statusText.value = '正在只读扫描变更...';
+        previewOpen.value = false;
+        statusText.value = '正在扫描红心变化并智能分类...';
         try {
           const s = await service.db.getSettings();
           currentMode.value = s.classifierMode || 'cloud';
@@ -4052,7 +3938,7 @@ function createMainPage(ctx, service, { openSettings }) {
             h(
               'p',
               { class: 'aips-hero-desc' },
-              '自动移出取消红心的歌，将新增红心归入场景 / 年代 / 独占歌单，并保护年代歌单开头顺序'
+              '自动扫描取消红心与新增红心并智能归类，预览确认后在后台安全同步，同时保护年代歌单开头顺序'
             ),
             h('div', { class: 'aips-hero-actions' }, [
               h(
@@ -4060,18 +3946,9 @@ function createMainPage(ctx, service, { openSettings }) {
                 {
                   class: 'aips-btn aips-btn-primary aips-btn-hero',
                   disabled: busy.value,
-                  onClick: handleOneClickOrganize,
-                },
-                busy.value ? '正在整理中...' : '一键整理歌单'
-              ),
-              h(
-                'button',
-                {
-                  class: 'aips-btn aips-btn-hero-sub',
-                  disabled: busy.value,
                   onClick: handleScanPreview,
                 },
-                '先预览再确认'
+                busy.value ? '正在扫描与分类...' : '一键整理歌单'
               ),
             ]),
             statusText.value
