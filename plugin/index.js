@@ -3421,197 +3421,6 @@ __exports.rollbackSyncRun = rollbackSyncRun;
 
 });
 
-__define("./toolbox/dedup.js", (__require, __exports) => {
-const { splitArtistAndTitle } = __require("./classifier/features.js");
-
-// 常见繁简高频音乐字映射，辅助发现《愛》/《爱》、《她不爱我》/《他不爱我》等同曲变体
-const TRAD_TO_SIMP = {
-  愛: '爱', 戀: '恋', 夢: '梦', 風: '风', 雲: '云', 紅: '红', 藍: '蓝', 聽: '听', 說: '说',
-  誰: '谁', 還: '还', 過: '过', 時: '时', 間: '间', 燈: '灯', 煙: '烟', 淚: '泪', 傷: '伤',
-  離: '离', 別: '别', 願: '愿', 緣: '缘', 華: '华', 國: '国', 語: '语', 粵: '粤', 經: '经',
-  錄: '录', 製: '制', 選: '选', 聲: '声', 樂: '乐', 歌: '歌', 飛: '飞', 雙: '双', 獨: '独',
-  無: '无', 盡: '尽', 終: '终', 遠: '远', 舊: '旧', 歲: '岁', 歡: '欢', 嘆: '叹', 問: '问',
-  開: '开', 關: '关', 門: '门', 錯: '错', 對: '对', 寫: '写', 畫: '画', 詩: '诗', 劍: '剑',
-  俠: '侠', 龍: '龙', 鳳: '凤', 蓮: '莲', 葉: '叶', 歸: '归', 陽: '阳', 陰: '阴', 魚: '鱼',
-  鳥: '鸟', 鐘: '钟', 鏡: '镜', 鎖: '锁', 網: '网', 遊: '游', 戲: '戏', 戰: '战', 靈: '灵',
-  塵: '尘', 銀: '银', 鐵: '铁', 鋼: '钢', 琴: '琴', 頭: '头', 臉: '脸', 眼: '眼', 覺: '觉',
-  記: '记', 憶: '忆', 溫: '温', 滿: '满', 淺: '浅', 濃: '浓', 濕: '湿', 涼: '凉', 暖: '暖',
-};
-
-function toSimplified(str) {
-  let out = '';
-  for (const ch of String(str || '')) {
-    out += TRAD_TO_SIMP[ch] || ch;
-  }
-  return out;
-}
-
-function extractBaseTitle(rawTitle) {
-  let s = toSimplified(rawTitle).normalize('NFKC').trim();
-  // 去掉末尾括号里的版本说明与修饰词
-  s = s.replace(/\s*[（(][^()（）]*(?:live|mix|remix|ver|version|edit|remaster|taylor|版|现场|翻唱|原唱|主题曲|插曲|片尾曲|片头曲|feat|concert|arrange|伴奏|纯音乐)[^()（）]*[)）]/gi, '');
-  s = s.replace(/\s*\[[^\]]*\]/g, '');
-  s = s.replace(/[·\-—–:：]\s*(?:20\d\d|live|remix|重制|重录|经典版|新版).*$/i, '');
-  return s.trim();
-}
-
-function canonicalizeKey(str) {
-  return toSimplified(str)
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[\s\p{P}\p{S}]+/gu, '');
-}
-
-/**
- * 三层重复歌曲检测（参考 gpt.md 实战分级）：
- * - tier1_sameAudioId : 相同平台录音编号（audio_id 一致，纯重复）
- * - tier2_sameArtistTitle : 同歌手、同基础歌名、不同录音编号
- * - tier3_sameSongVariant : 同曲不同版本 / 翻唱 / Live / 异名变体（含 audio_group_id / similar_audio_id 或标题高度一致）
- */
-function detectDuplicateTracks(likedTracks, audioMetaMap = new Map()) {
-  const enriched = (likedTracks || []).map((t, idx) => {
-    const { artistText, title, singers } = splitArtistAndTitle(t.name, t.singers);
-    const meta = audioMetaMap.get(String(t.mixId)) || null;
-    const audioId = String(meta?.audioId || t.audioId || '').trim();
-    const similarId = String(meta?.similarAudioId || '').trim();
-    const groupId = String(meta?.audioGroupId || '').trim();
-    const baseTitle = extractBaseTitle(title);
-    const canonTitle = canonicalizeKey(baseTitle);
-    const canonArtist = canonicalizeKey(singers.length ? singers.join('') : artistText);
-
-    return {
-      seq: idx + 1,
-      track: t,
-      title,
-      baseTitle,
-      canonTitle,
-      artistText: singers.length ? singers.join('、') : artistText,
-      canonArtist,
-      audioId: audioId && audioId !== '0' ? audioId : '',
-      similarId: similarId && similarId !== '0' ? similarId : '',
-      groupId: groupId && groupId !== '0' ? groupId : '',
-    };
-  });
-
-  // 1. Tier 1: 同 audioId
-  const tier1Groups = [];
-  const byAudioId = new Map();
-  for (const item of enriched) {
-    if (!item.audioId) continue;
-    if (!byAudioId.has(item.audioId)) byAudioId.set(item.audioId, []);
-    byAudioId.get(item.audioId).push(item);
-  }
-  const tier1PairSet = new Set();
-  for (const [audioId, items] of byAudioId) {
-    if (items.length < 2) continue;
-    tier1Groups.push({
-      tier: 'tier1',
-      label: items[0].baseTitle || items[0].title,
-      key: `audio:${audioId}`,
-      items,
-    });
-    for (let i = 0; i < items.length; i++) {
-      for (let j = i + 1; j < items.length; j++) {
-        tier1PairSet.add(`${items[i].seq}:${items[j].seq}`);
-      }
-    }
-  }
-
-  // 2. Tier 2 & Tier 3: 按基础歌名分组 + similarId/groupId 跨标题聚合
-  const byCanonTitle = new Map();
-  for (const item of enriched) {
-    if (item.canonTitle.length < 1) continue;
-    if (!byCanonTitle.has(item.canonTitle)) byCanonTitle.set(item.canonTitle, []);
-    byCanonTitle.get(item.canonTitle).push(item);
-  }
-
-  const tier2Groups = [];
-  const tier3Groups = [];
-  const coveredSeqPairs = new Set(tier1PairSet);
-
-  for (const [canonTitle, items] of byCanonTitle) {
-    if (items.length < 2) continue;
-    // 若组内全部对子已经在 Tier 1 报告过，跳过重复展示
-    const allInTier1 = items.every((a, i) =>
-      items.slice(i + 1).every((b) => tier1PairSet.has(`${a.seq}:${b.seq}`) || tier1PairSet.has(`${b.seq}:${a.seq}`))
-    );
-    if (allInTier1) continue;
-
-    const uniqueArtists = new Set(items.map((x) => x.canonArtist).filter(Boolean));
-    const uniqueRawTitles = new Set(items.map((x) => canonicalizeKey(x.title)));
-
-    if (uniqueArtists.size === 1 && uniqueRawTitles.size === 1) {
-      tier2Groups.push({
-        tier: 'tier2',
-        label: items[0].baseTitle || items[0].title,
-        key: `same:${canonTitle}`,
-        items,
-      });
-    } else {
-      tier3Groups.push({
-        tier: 'tier3',
-        label: items[0].baseTitle || items[0].title,
-        key: `variant:${canonTitle}`,
-        items,
-      });
-    }
-    for (let i = 0; i < items.length; i++) {
-      for (let j = i + 1; j < items.length; j++) {
-        coveredSeqPairs.add(`${items[i].seq}:${items[j].seq}`);
-      }
-    }
-  }
-
-  // 补充：不同歌名但同 similarId / groupId（如《他不爱我》/《她不爱我》、《画心》/《画心II》）
-  for (const field of ['similarId', 'groupId']) {
-    const byId = new Map();
-    for (const item of enriched) {
-      const val = item[field];
-      if (!val) continue;
-      if (!byId.has(val)) byId.set(val, []);
-      byId.get(val).push(item);
-    }
-    for (const [val, items] of byId) {
-      if (items.length < 2) continue;
-      const hasUncovered = items.some((a, i) =>
-        items.slice(i + 1).some((b) => !coveredSeqPairs.has(`${a.seq}:${b.seq}`) && !coveredSeqPairs.has(`${b.seq}:${a.seq}`))
-      );
-      if (!hasUncovered) continue;
-      tier3Groups.push({
-        tier: 'tier3',
-        label: [...new Set(items.map((x) => x.baseTitle || x.title))].join(' / '),
-        key: `${field}:${val}`,
-        items,
-      });
-      for (let i = 0; i < items.length; i++) {
-        for (let j = i + 1; j < items.length; j++) {
-          coveredSeqPairs.add(`${items[i].seq}:${items[j].seq}`);
-        }
-      }
-    }
-  }
-
-  const involvedSeqs = new Set();
-  for (const g of [...tier1Groups, ...tier2Groups, ...tier3Groups]) {
-    for (const it of g.items) involvedSeqs.add(it.seq);
-  }
-
-  return {
-    totalLiked: enriched.length,
-    totalGroups: tier1Groups.length + tier2Groups.length + tier3Groups.length,
-    totalInvolvedEntries: involvedSeqs.size,
-    tier1Groups,
-    tier2Groups,
-    tier3Groups,
-  };
-}
-
-__exports.extractBaseTitle = extractBaseTitle;
-__exports.canonicalizeKey = canonicalizeKey;
-__exports.detectDuplicateTracks = detectDuplicateTracks;
-
-});
-
 __define("./service.js", (__require, __exports) => {
 const { DEFAULT_LLM_PROFILE } = __require("./constants.js");
 const { PluginDatabase } = __require("./storage/db.js");
@@ -3622,7 +3431,6 @@ const { buildTrainingDataset, LocalPlaylistModel } = __require("./classifier/loc
 const { ClassificationOrchestrator } = __require("./classifier/index.js");
 const { LlmClient } = __require("./classifier/llmClient.js");
 const { executeSyncPlan, rollbackSyncRun } = __require("./sync/runner.js");
-const { detectDuplicateTracks } = __require("./toolbox/dedup.js");
 
 class AiPlaylistSyncService {
   constructor(ctx) {
@@ -3972,18 +3780,7 @@ class AiPlaylistSyncService {
     });
   }
 
-  // ---------- 重复歌曲体检与批次撤销 ----------
-
-  async scanDuplicates(deepFetchAudioMeta = true, onStatus = null) {
-    if (!this.lastSnapshot) await this.scanAndPreview(onStatus);
-    const likedTracks = this.lastSnapshot.liked.tracks;
-    let audioMetaMap = new Map();
-    if (deepFetchAudioMeta) {
-      if (onStatus) onStatus(`正在补充查询 ${likedTracks.length} 首红心歌曲的录音编号元数据...`);
-      audioMetaMap = await this.kugou.fetchSongAudioMetaBatch(likedTracks.map((t) => t.mixId));
-    }
-    return detectDuplicateTracks(likedTracks, audioMetaMap);
-  }
+  // ---------- 批次撤销 ----------
 
   async rollbackRun(runId) {
     const settings = await this.db.getSettings();
@@ -4024,9 +3821,8 @@ function createMainPage(ctx, service, { openSettings }) {
   return defineComponent({
     name: 'AiPlaylistSyncMainPage',
     setup() {
-      // 主视图默认极简「一键整理」，低频能力收进「更多工具」
-      const viewMode = ref('home'); // 'home' | 'tools'
-      const activeTool = ref('history'); // 'history' | 'dedup'
+      // 主视图默认极简「一键整理」，历史记录独立轻量切换
+      const viewMode = ref('home'); // 'home' | 'history'
 
       const busy = ref(false);
       const statusText = ref('');
@@ -4037,10 +3833,6 @@ function createMainPage(ctx, service, { openSettings }) {
       const organizeReport = ref(null);
       const historyRuns = ref([]);
       const reclassifyingKey = ref('');
-
-      // 更多工具状态
-      const dupReport = ref(null);
-      const toolboxBusy = ref(false);
 
       const loadInitial = async () => {
         try {
@@ -4244,21 +4036,6 @@ function createMainPage(ctx, service, { openSettings }) {
           ctx.toast.danger(`撤销失败：${err?.message || String(err)}`);
         } finally {
           busy.value = false;
-          statusText.value = '';
-        }
-      };
-
-      // ---------- 更多工具动作 ----------
-      const handleScanDup = async () => {
-        toolboxBusy.value = true;
-        statusText.value = '正在扫描『我喜欢』重复歌曲...';
-        try {
-          dupReport.value = await service.scanDuplicates(true, (msg) => (statusText.value = msg));
-          ctx.toast.success(`共发现 ${dupReport.value.totalGroups} 组重复/变体歌曲`);
-        } catch (err) {
-          ctx.toast.danger(`查重失败：${err?.message || String(err)}`);
-        } finally {
-          toolboxBusy.value = false;
           statusText.value = '';
         }
       };
@@ -4567,109 +4344,61 @@ function createMainPage(ctx, service, { openSettings }) {
         ]);
       };
 
-      // ---------- 二级「更多工具」视图（收纳全部低频扩展工具） ----------
-      const renderToolsView = () => {
-        return h('div', { class: 'aips-stack' }, [
-          h('div', { class: 'aips-tabs' }, [
-            ...[
-              { id: 'history', label: '整理记录与撤销' },
-              { id: 'dedup', label: '重复歌曲体检' },
-            ].map((t) =>
+      // ---------- 整理记录与一键撤销视图 ----------
+      const renderHistoryView = () =>
+        h('div', { class: 'aips-home-wrap' }, [
+          h('section', { class: 'aips-card' }, [
+            h('div', { class: 'aips-card-header' }, [
+              h('h3', { class: 'aips-title' }, '历史整理记录'),
               h(
                 'button',
                 {
-                  class: ['aips-tab', activeTool.value === t.id ? 'is-active' : ''],
-                  onClick: () => (activeTool.value = t.id),
+                  class: 'aips-btn aips-btn-sm',
+                  onClick: async () => (historyRuns.value = await service.db.getSyncRuns(20)),
                 },
-                t.label
-              )
-            ),
+                '刷新'
+              ),
+            ]),
+            historyRuns.value.length === 0
+              ? h('p', { class: 'aips-muted aips-text-sm' }, '尚无整理记录。')
+              : h('table', { class: 'aips-table' }, [
+                  h('thead', null, [
+                    h('tr', null, [
+                      h('th', null, '时间'),
+                      h('th', null, '状态'),
+                      h('th', null, '红心数'),
+                      h('th', null, '清理 / 新增'),
+                      h('th', null, '操作'),
+                    ]),
+                  ]),
+                  h(
+                    'tbody',
+                    null,
+                    historyRuns.value.map((r) =>
+                      h('tr', { key: r.runId }, [
+                        h('td', { class: 'aips-text-xs' }, formatTime(r.startedAt)),
+                        h('td', null, h('span', { class: ['aips-badge', r.status === 'completed' ? 'aips-badge-new' : 'aips-badge-warn'] }, r.status)),
+                        h('td', null, String(r.likedCountAfter || r.likedCountBefore)),
+                        h('td', null, `清理 ${r.actualRemove} / 新增 ${r.actualAdd}`),
+                        h(
+                          'td',
+                          null,
+                          h(
+                            'button',
+                            {
+                              class: 'aips-btn aips-btn-xs',
+                              disabled: busy.value || (r.actualAdd === 0 && r.actualRemove === 0),
+                              onClick: () => handleRollback(r.runId),
+                            },
+                            '撤销此批次'
+                          )
+                        ),
+                      ])
+                    )
+                  ),
+                ]),
           ]),
-
-          activeTool.value === 'history'
-            ? h('section', { class: 'aips-card' }, [
-                h('div', { class: 'aips-card-header' }, [
-                  h('h3', { class: 'aips-title' }, '历史整理记录'),
-                  h('button', { class: 'aips-btn aips-btn-sm', onClick: async () => (historyRuns.value = await service.db.getSyncRuns(20)) }, '刷新'),
-                ]),
-                historyRuns.value.length === 0
-                  ? h('p', { class: 'aips-muted aips-text-sm' }, '尚无整理记录。')
-                  : h('table', { class: 'aips-table' }, [
-                      h('thead', null, [
-                        h('tr', null, [
-                          h('th', null, '时间'),
-                          h('th', null, '状态'),
-                          h('th', null, '红心数'),
-                          h('th', null, '清理 / 新增'),
-                          h('th', null, '操作'),
-                        ]),
-                      ]),
-                      h(
-                        'tbody',
-                        null,
-                        historyRuns.value.map((r) =>
-                          h('tr', { key: r.runId }, [
-                            h('td', { class: 'aips-text-xs' }, formatTime(r.startedAt)),
-                            h('td', null, h('span', { class: ['aips-badge', r.status === 'completed' ? 'aips-badge-new' : 'aips-badge-warn'] }, r.status)),
-                            h('td', null, String(r.likedCountAfter || r.likedCountBefore)),
-                            h('td', null, `清理 ${r.actualRemove} / 新增 ${r.actualAdd}`),
-                            h(
-                              'td',
-                              null,
-                              h(
-                                'button',
-                                {
-                                  class: 'aips-btn aips-btn-xs',
-                                  disabled: busy.value || (r.actualAdd === 0 && r.actualRemove === 0),
-                                  onClick: () => handleRollback(r.runId),
-                                },
-                                '撤销此批次'
-                              )
-                            ),
-                          ])
-                        )
-                      ),
-                    ]),
-              ])
-            : null,
-
-          activeTool.value === 'dedup'
-            ? h('section', { class: 'aips-card' }, [
-                h('div', { class: 'aips-card-header' }, [
-                  h('h3', { class: 'aips-title' }, '『我喜欢』重复歌曲体检'),
-                  h('button', { class: 'aips-btn aips-btn-sm aips-btn-primary', disabled: toolboxBusy.value, onClick: handleScanDup }, toolboxBusy.value ? '扫描中...' : '开始查重'),
-                ]),
-                !dupReport.value
-                  ? h('p', { class: 'aips-muted aips-text-sm' }, '扫描『我喜欢』中的相同录音编号、同歌手同名及翻唱/Live 变体，列出精确序号。')
-                  : h('div', { class: 'aips-stack' }, [
-                      h('div', { class: 'aips-text-sm' }, `共发现 ${dupReport.value.totalGroups} 组（涉及 ${dupReport.value.totalInvolvedEntries} 条）`),
-                      ...[
-                        { title: '相同平台录音编号（纯重复）', groups: dupReport.value.tier1Groups },
-                        { title: '同歌手同名不同录音', groups: dupReport.value.tier2Groups },
-                        { title: '同曲不同版本 / 翻唱 / Live / 异名', groups: dupReport.value.tier3Groups },
-                      ].map((sec) =>
-                        sec.groups.length === 0
-                          ? null
-                          : h('div', { class: 'aips-subcard' }, [
-                              h('strong', { class: 'aips-text-sm' }, `${sec.title} (${sec.groups.length} 组)`),
-                              h(
-                                'div',
-                                { class: 'aips-scroll-list aips-mt-6' },
-                                sec.groups.map((g) =>
-                                  h('div', { class: 'aips-dup-row', key: g.key }, [
-                                    h('span', { class: 'aips-badge' }, g.items.map((i) => `#${i.seq}`).join(' / ')),
-                                    h('span', { class: 'aips-text-sm' }, g.label),
-                                    h('span', { class: 'aips-text-xs aips-muted' }, g.items.map((i) => `#${i.seq} ${i.artistText}《${i.title}》`).join(' | ')),
-                                  ])
-                                )
-                              ),
-                            ])
-                      ),
-                    ]),
-              ])
-            : null,
         ]);
-      };
 
       return () => {
         const modeMap = { cloud: '云端 AI', hybrid: '混合模式', local: '纯本地' };
@@ -4686,17 +4415,17 @@ function createMainPage(ctx, service, { openSettings }) {
                 {
                   class: 'aips-btn aips-btn-sm',
                   onClick: () => {
-                    viewMode.value = viewMode.value === 'home' ? 'tools' : 'home';
+                    viewMode.value = viewMode.value === 'home' ? 'history' : 'home';
                   },
                 },
-                viewMode.value === 'home' ? '更多工具' : '← 返回一键整理'
+                viewMode.value === 'home' ? '整理记录' : '← 返回一键整理'
               ),
               h('button', { class: 'aips-btn aips-btn-sm', onClick: openSettings }, '设置'),
             ]),
           ]),
 
           h('main', { class: 'aips-body' }, [
-            viewMode.value === 'home' ? renderHomeView() : renderToolsView(),
+            viewMode.value === 'home' ? renderHomeView() : renderHistoryView(),
           ]),
         ]);
       };

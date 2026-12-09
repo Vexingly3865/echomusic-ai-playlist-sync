@@ -7,7 +7,6 @@ import { buildTrainingDataset, LocalPlaylistModel } from './classifier/localMode
 import { ClassificationOrchestrator } from './classifier/index.js';
 import { LlmClient } from './classifier/llmClient.js';
 import { executeSyncPlan, rollbackSyncRun } from './sync/runner.js';
-import { detectDuplicateTracks } from './toolbox/dedup.js';
 
 export class AiPlaylistSyncService {
   constructor(ctx) {
@@ -357,18 +356,7 @@ export class AiPlaylistSyncService {
     });
   }
 
-  // ---------- 重复歌曲体检与批次撤销 ----------
-
-  async scanDuplicates(deepFetchAudioMeta = true, onStatus = null) {
-    if (!this.lastSnapshot) await this.scanAndPreview(onStatus);
-    const likedTracks = this.lastSnapshot.liked.tracks;
-    let audioMetaMap = new Map();
-    if (deepFetchAudioMeta) {
-      if (onStatus) onStatus(`正在补充查询 ${likedTracks.length} 首红心歌曲的录音编号元数据...`);
-      audioMetaMap = await this.kugou.fetchSongAudioMetaBatch(likedTracks.map((t) => t.mixId));
-    }
-    return detectDuplicateTracks(likedTracks, audioMetaMap);
-  }
+  // ---------- 批次撤销 ----------
 
   async rollbackRun(runId) {
     const settings = await this.db.getSettings();

@@ -20,9 +20,8 @@ export function createMainPage(ctx, service, { openSettings }) {
   return defineComponent({
     name: 'AiPlaylistSyncMainPage',
     setup() {
-      // 主视图默认极简「一键整理」，低频能力收进「更多工具」
-      const viewMode = ref('home'); // 'home' | 'tools'
-      const activeTool = ref('history'); // 'history' | 'dedup'
+      // 主视图默认极简「一键整理」，历史记录独立轻量切换
+      const viewMode = ref('home'); // 'home' | 'history'
 
       const busy = ref(false);
       const statusText = ref('');
@@ -33,10 +32,6 @@ export function createMainPage(ctx, service, { openSettings }) {
       const organizeReport = ref(null);
       const historyRuns = ref([]);
       const reclassifyingKey = ref('');
-
-      // 更多工具状态
-      const dupReport = ref(null);
-      const toolboxBusy = ref(false);
 
       const loadInitial = async () => {
         try {
@@ -240,21 +235,6 @@ export function createMainPage(ctx, service, { openSettings }) {
           ctx.toast.danger(`撤销失败：${err?.message || String(err)}`);
         } finally {
           busy.value = false;
-          statusText.value = '';
-        }
-      };
-
-      // ---------- 更多工具动作 ----------
-      const handleScanDup = async () => {
-        toolboxBusy.value = true;
-        statusText.value = '正在扫描『我喜欢』重复歌曲...';
-        try {
-          dupReport.value = await service.scanDuplicates(true, (msg) => (statusText.value = msg));
-          ctx.toast.success(`共发现 ${dupReport.value.totalGroups} 组重复/变体歌曲`);
-        } catch (err) {
-          ctx.toast.danger(`查重失败：${err?.message || String(err)}`);
-        } finally {
-          toolboxBusy.value = false;
           statusText.value = '';
         }
       };
@@ -563,109 +543,61 @@ export function createMainPage(ctx, service, { openSettings }) {
         ]);
       };
 
-      // ---------- 二级「更多工具」视图（收纳全部低频扩展工具） ----------
-      const renderToolsView = () => {
-        return h('div', { class: 'aips-stack' }, [
-          h('div', { class: 'aips-tabs' }, [
-            ...[
-              { id: 'history', label: '整理记录与撤销' },
-              { id: 'dedup', label: '重复歌曲体检' },
-            ].map((t) =>
+      // ---------- 整理记录与一键撤销视图 ----------
+      const renderHistoryView = () =>
+        h('div', { class: 'aips-home-wrap' }, [
+          h('section', { class: 'aips-card' }, [
+            h('div', { class: 'aips-card-header' }, [
+              h('h3', { class: 'aips-title' }, '历史整理记录'),
               h(
                 'button',
                 {
-                  class: ['aips-tab', activeTool.value === t.id ? 'is-active' : ''],
-                  onClick: () => (activeTool.value = t.id),
+                  class: 'aips-btn aips-btn-sm',
+                  onClick: async () => (historyRuns.value = await service.db.getSyncRuns(20)),
                 },
-                t.label
-              )
-            ),
+                '刷新'
+              ),
+            ]),
+            historyRuns.value.length === 0
+              ? h('p', { class: 'aips-muted aips-text-sm' }, '尚无整理记录。')
+              : h('table', { class: 'aips-table' }, [
+                  h('thead', null, [
+                    h('tr', null, [
+                      h('th', null, '时间'),
+                      h('th', null, '状态'),
+                      h('th', null, '红心数'),
+                      h('th', null, '清理 / 新增'),
+                      h('th', null, '操作'),
+                    ]),
+                  ]),
+                  h(
+                    'tbody',
+                    null,
+                    historyRuns.value.map((r) =>
+                      h('tr', { key: r.runId }, [
+                        h('td', { class: 'aips-text-xs' }, formatTime(r.startedAt)),
+                        h('td', null, h('span', { class: ['aips-badge', r.status === 'completed' ? 'aips-badge-new' : 'aips-badge-warn'] }, r.status)),
+                        h('td', null, String(r.likedCountAfter || r.likedCountBefore)),
+                        h('td', null, `清理 ${r.actualRemove} / 新增 ${r.actualAdd}`),
+                        h(
+                          'td',
+                          null,
+                          h(
+                            'button',
+                            {
+                              class: 'aips-btn aips-btn-xs',
+                              disabled: busy.value || (r.actualAdd === 0 && r.actualRemove === 0),
+                              onClick: () => handleRollback(r.runId),
+                            },
+                            '撤销此批次'
+                          )
+                        ),
+                      ])
+                    )
+                  ),
+                ]),
           ]),
-
-          activeTool.value === 'history'
-            ? h('section', { class: 'aips-card' }, [
-                h('div', { class: 'aips-card-header' }, [
-                  h('h3', { class: 'aips-title' }, '历史整理记录'),
-                  h('button', { class: 'aips-btn aips-btn-sm', onClick: async () => (historyRuns.value = await service.db.getSyncRuns(20)) }, '刷新'),
-                ]),
-                historyRuns.value.length === 0
-                  ? h('p', { class: 'aips-muted aips-text-sm' }, '尚无整理记录。')
-                  : h('table', { class: 'aips-table' }, [
-                      h('thead', null, [
-                        h('tr', null, [
-                          h('th', null, '时间'),
-                          h('th', null, '状态'),
-                          h('th', null, '红心数'),
-                          h('th', null, '清理 / 新增'),
-                          h('th', null, '操作'),
-                        ]),
-                      ]),
-                      h(
-                        'tbody',
-                        null,
-                        historyRuns.value.map((r) =>
-                          h('tr', { key: r.runId }, [
-                            h('td', { class: 'aips-text-xs' }, formatTime(r.startedAt)),
-                            h('td', null, h('span', { class: ['aips-badge', r.status === 'completed' ? 'aips-badge-new' : 'aips-badge-warn'] }, r.status)),
-                            h('td', null, String(r.likedCountAfter || r.likedCountBefore)),
-                            h('td', null, `清理 ${r.actualRemove} / 新增 ${r.actualAdd}`),
-                            h(
-                              'td',
-                              null,
-                              h(
-                                'button',
-                                {
-                                  class: 'aips-btn aips-btn-xs',
-                                  disabled: busy.value || (r.actualAdd === 0 && r.actualRemove === 0),
-                                  onClick: () => handleRollback(r.runId),
-                                },
-                                '撤销此批次'
-                              )
-                            ),
-                          ])
-                        )
-                      ),
-                    ]),
-              ])
-            : null,
-
-          activeTool.value === 'dedup'
-            ? h('section', { class: 'aips-card' }, [
-                h('div', { class: 'aips-card-header' }, [
-                  h('h3', { class: 'aips-title' }, '『我喜欢』重复歌曲体检'),
-                  h('button', { class: 'aips-btn aips-btn-sm aips-btn-primary', disabled: toolboxBusy.value, onClick: handleScanDup }, toolboxBusy.value ? '扫描中...' : '开始查重'),
-                ]),
-                !dupReport.value
-                  ? h('p', { class: 'aips-muted aips-text-sm' }, '扫描『我喜欢』中的相同录音编号、同歌手同名及翻唱/Live 变体，列出精确序号。')
-                  : h('div', { class: 'aips-stack' }, [
-                      h('div', { class: 'aips-text-sm' }, `共发现 ${dupReport.value.totalGroups} 组（涉及 ${dupReport.value.totalInvolvedEntries} 条）`),
-                      ...[
-                        { title: '相同平台录音编号（纯重复）', groups: dupReport.value.tier1Groups },
-                        { title: '同歌手同名不同录音', groups: dupReport.value.tier2Groups },
-                        { title: '同曲不同版本 / 翻唱 / Live / 异名', groups: dupReport.value.tier3Groups },
-                      ].map((sec) =>
-                        sec.groups.length === 0
-                          ? null
-                          : h('div', { class: 'aips-subcard' }, [
-                              h('strong', { class: 'aips-text-sm' }, `${sec.title} (${sec.groups.length} 组)`),
-                              h(
-                                'div',
-                                { class: 'aips-scroll-list aips-mt-6' },
-                                sec.groups.map((g) =>
-                                  h('div', { class: 'aips-dup-row', key: g.key }, [
-                                    h('span', { class: 'aips-badge' }, g.items.map((i) => `#${i.seq}`).join(' / ')),
-                                    h('span', { class: 'aips-text-sm' }, g.label),
-                                    h('span', { class: 'aips-text-xs aips-muted' }, g.items.map((i) => `#${i.seq} ${i.artistText}《${i.title}》`).join(' | ')),
-                                  ])
-                                )
-                              ),
-                            ])
-                      ),
-                    ]),
-              ])
-            : null,
         ]);
-      };
 
       return () => {
         const modeMap = { cloud: '云端 AI', hybrid: '混合模式', local: '纯本地' };
@@ -682,17 +614,17 @@ export function createMainPage(ctx, service, { openSettings }) {
                 {
                   class: 'aips-btn aips-btn-sm',
                   onClick: () => {
-                    viewMode.value = viewMode.value === 'home' ? 'tools' : 'home';
+                    viewMode.value = viewMode.value === 'home' ? 'history' : 'home';
                   },
                 },
-                viewMode.value === 'home' ? '更多工具' : '← 返回一键整理'
+                viewMode.value === 'home' ? '整理记录' : '← 返回一键整理'
               ),
               h('button', { class: 'aips-btn aips-btn-sm', onClick: openSettings }, '设置'),
             ]),
           ]),
 
           h('main', { class: 'aips-body' }, [
-            viewMode.value === 'home' ? renderHomeView() : renderToolsView(),
+            viewMode.value === 'home' ? renderHomeView() : renderHistoryView(),
           ]),
         ]);
       };
