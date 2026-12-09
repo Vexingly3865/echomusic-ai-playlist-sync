@@ -1,0 +1,10 @@
+{
+  "name": "AI 分类歌单同步插件源",
+  "plugins": [
+    {
+      "id": "ai-playlist-sync",
+      "packagePath": "plugin",
+      "tags": ["歌单", "AI分类", "效率工具"]
+    }
+  ]
+}

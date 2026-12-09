@@ -1,0 +1,16 @@
+# 个人对话与本地需求草稿（包含个人歌单记录，严禁提交到公开仓库）
+gpt.md
+docs/
+
+# 本地数据与密钥文件
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+
+# 依赖与系统临时文件
+node_modules/
+.DS_Store
+Thumbs.db
+*.log

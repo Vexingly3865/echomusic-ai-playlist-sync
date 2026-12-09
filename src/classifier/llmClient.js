@@ -1,0 +1,252 @@
+import { buildClassificationMessages, parseLlmClassificationJson } from './promptBuilder.js';
+
+function normalizeBaseUrl(baseUrl) {
+  return String(baseUrl || '')
+    .trim()
+    .replace(/\/+$/, '');
+}
+
+function buildChatCompletionsUrl(baseUrl) {
+  const base = normalizeBaseUrl(baseUrl);
+  if (!base) throw new Error('未配置大模型 Base URL');
+  if (base.endsWith('/chat/completions')) return base;
+  return `${base}/chat/completions`;
+}
+
+export function buildModelsUrl(baseUrl) {
+  const base = normalizeBaseUrl(baseUrl);
+  if (!base) throw new Error('未配置大模型 Base URL');
+  if (base.endsWith('/chat/completions')) {
+    return base.replace(/\/chat\/completions$/, '/models');
+  }
+  if (base.endsWith('/models')) return base;
+  return `${base}/models`;
+}
+
+export function parseModelsResponse(rawText) {
+  const data = typeof rawText === 'string' ? JSON.parse(rawText) : rawText;
+  const list = Array.isArray(data)
+    ? data
+    : Array.isArray(data?.data)
+      ? data.data
+      : Array.isArray(data?.models)
+        ? data.models
+        : [];
+
+  const names = [];
+  const seen = new Set();
+  for (const item of list) {
+    let id =
+      typeof item === 'string'
+        ? item
+        : String(item?.id ?? item?.name ?? item?.model ?? '').trim();
+    if (!id) continue;
+    // 兼容 Gemini OpenAI 兼容接口返回的 "models/gemini-2.5-flash"
+    if (id.startsWith('models/')) id = id.slice('models/'.length);
+    if (!seen.has(id)) {
+      seen.add(id);
+      names.push(id);
+    }
+  }
+  names.sort((a, b) => a.localeCompare(b));
+  return names;
+}
+
+export class LlmClient {
+  constructor(ctx) {
+    this.ctx = ctx;
+  }
+
+  async _requestText({ url, method = 'GET', headers = {}, body = undefined, timeoutMs = 60000, signal }) {
+    if (this.ctx?.net?.request) {
+      const res = await this.ctx.net.request({
+        url,
+        method,
+        headers,
+        ...(body !== undefined ? { body } : {}),
+        responseType: 'text',
+        timeoutMs,
+        signal,
+      });
+      return {
+        status: Number(res?.status || 0),
+        text: typeof res?.data === 'string' ? res.data : JSON.stringify(res?.data ?? ''),
+      };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onAbort = () => controller.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const res = await fetch(url, {
+        method,
+        headers,
+        ...(body !== undefined ? { body } : {}),
+        signal: controller.signal,
+      });
+      return {
+        status: res.status,
+        text: await res.text(),
+      };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  async _postJson(url, headers, bodyObj, timeoutMs = 60000, signal) {
+    return this._requestText({
+      url,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...headers,
+      },
+      body: JSON.stringify(bodyObj),
+      timeoutMs,
+      signal,
+    });
+  }
+
+  async fetchModels(profile, signal) {
+    const start = Date.now();
+    const url = buildModelsUrl(profile.baseUrl);
+    const headers = {};
+    if (profile.apiKey) {
+      headers.Authorization = `Bearer ${profile.apiKey}`;
+    }
+
+    const tryGet = async (targetUrl) => {
+      const res = await this._requestText({
+        url: targetUrl,
+        method: 'GET',
+        headers,
+        timeoutMs: Math.min(Number(profile.timeoutMs || 30000), 30000),
+        signal,
+      });
+      if (res.status < 200 || res.status >= 300) {
+        let errMsg = `HTTP ${res.status}`;
+        try {
+          const parsed = JSON.parse(res.text);
+          errMsg = parsed?.error?.message || parsed?.message || errMsg;
+        } catch {
+          if (res.text) errMsg += `: ${res.text.slice(0, 120)}`;
+        }
+        throw new Error(errMsg);
+      }
+      return parseModelsResponse(res.text);
+    };
+
+    try {
+      const models = await tryGet(url);
+      if (models.length > 0) {
+        return { models, latencyMs: Date.now() - start, sourceUrl: url };
+      }
+      throw new Error('远端返回的模型列表为空');
+    } catch (primaryErr) {
+      // 若是本机 Ollama，兜底尝试 /api/tags
+      if (profile.providerType === 'ollama' || /11434/.test(String(profile.baseUrl || ''))) {
+        try {
+          const u = new URL(url);
+          const ollamaUrl = `${u.origin}/api/tags`;
+          const models = await tryGet(ollamaUrl);
+          if (models.length > 0) {
+            return { models, latencyMs: Date.now() - start, sourceUrl: ollamaUrl };
+          }
+        } catch {
+          // ignore fallback error
+        }
+      }
+      throw new Error(`拉取模型列表失败（${primaryErr?.message || String(primaryErr)}）`);
+    }
+  }
+
+  async chatCompletion(profile, messages, signal) {
+    const url = buildChatCompletionsUrl(profile.baseUrl);
+    if (!profile.model) throw new Error('未配置大模型 Model 名称');
+
+    const headers = {};
+    if (profile.apiKey) {
+      headers.Authorization = `Bearer ${profile.apiKey}`;
+    }
+
+    const payload = {
+      model: profile.model,
+      messages,
+      temperature: Number.isFinite(Number(profile.temperature)) ? Number(profile.temperature) : 0.2,
+      max_tokens: Number(profile.maxTokens || 4096),
+    };
+
+    let lastError = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
+      try {
+        const res = await this._postJson(url, headers, payload, Number(profile.timeoutMs || 60000), signal);
+        if (res.status < 200 || res.status >= 300) {
+          let errMsg = `HTTP ${res.status}`;
+          try {
+            const parsed = JSON.parse(res.text);
+            errMsg = parsed?.error?.message || parsed?.message || errMsg;
+          } catch {
+            if (res.text) errMsg += `: ${res.text.slice(0, 160)}`;
+          }
+          // 401/403/404 直接抛出，不无意义重试
+          if ([400, 401, 403, 404].includes(res.status)) {
+            throw new Error(`大模型接口返回错误（${errMsg}）`);
+          }
+          throw new Error(`大模型请求失败（${errMsg}）`);
+        }
+
+        const data = JSON.parse(res.text);
+        const content = data?.choices?.[0]?.message?.content;
+        if (typeof content !== 'string' || !content.trim()) {
+          throw new Error('大模型响应中缺少 message.content');
+        }
+        return {
+          content,
+          usage: data?.usage || null,
+          model: data?.model || profile.model,
+        };
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err;
+        lastError = err;
+        if (/400|401|403|404/.test(String(err?.message || ''))) throw err;
+      }
+    }
+    throw lastError || new Error('大模型调用失败');
+  }
+
+  async testConnection(profile, signal) {
+    const start = Date.now();
+    const res = await this.chatCompletion(
+      profile,
+      [
+        { role: 'system', content: '你是一个连通性测试助手，只回复 JSON：{"ok":true}' },
+        { role: 'user', content: 'ping' },
+      ],
+      signal
+    );
+    return {
+      ok: true,
+      latencyMs: Date.now() - start,
+      model: res.model,
+      preview: res.content.slice(0, 80),
+    };
+  }
+
+  async classifyBatch(profile, items, profiles, signal) {
+    const messages = buildClassificationMessages({
+      items,
+      profiles,
+      extraSystemPrompt: profile.extraSystemPrompt || '',
+    });
+    const res = await this.chatCompletion(profile, messages, signal);
+    const parsed = parseLlmClassificationJson(res.content);
+    return {
+      results: parsed,
+      usage: res.usage,
+      model: res.model,
+    };
+  }
+}

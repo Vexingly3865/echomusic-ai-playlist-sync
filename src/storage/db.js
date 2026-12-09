@@ -1,0 +1,683 @@
+import { DB_NAME, DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, KNOWN_PLAYLIST_PRESETS } from '../constants.js';
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS kv_store (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlist_profiles (
+  list_id TEXT PRIMARY KEY,
+  global_id TEXT DEFAULT '',
+  name TEXT NOT NULL,
+  dimension_group TEXT NOT NULL DEFAULT 'scene',
+  is_exclusive INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  description TEXT DEFAULT '',
+  keywords_json TEXT DEFAULT '[]',
+  exclude_keywords_json TEXT DEFAULT '[]',
+  pinned_tracks_json TEXT DEFAULT '[]',
+  last_count INTEGER DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS track_features (
+  track_key TEXT PRIMARY KEY,
+  hash TEXT DEFAULT '',
+  mix_id TEXT DEFAULT '',
+  audio_id TEXT DEFAULT '',
+  name TEXT NOT NULL,
+  singers_json TEXT DEFAULT '[]',
+  album_id TEXT DEFAULT '',
+  album_name TEXT DEFAULT '',
+  bpm REAL DEFAULT 0,
+  bpm_type INTEGER DEFAULT 0,
+  timelen INTEGER DEFAULT 0,
+  publish_date TEXT DEFAULT '',
+  raw_lang TEXT DEFAULT '',
+  detected_lang TEXT DEFAULT '',
+  genre_tags_json TEXT DEFAULT '{}',
+  version_tags_json TEXT DEFAULT '[]',
+  lyric_summary TEXT DEFAULT '',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS album_cache (
+  album_id TEXT PRIMARY KEY,
+  album_name TEXT DEFAULT '',
+  intro TEXT DEFAULT '',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ignored_tracks (
+  track_key TEXT PRIMARY KEY,
+  hash TEXT DEFAULT '',
+  mix_id TEXT DEFAULT '',
+  name TEXT NOT NULL,
+  reason TEXT DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS llm_profiles (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  provider_type TEXT NOT NULL DEFAULT 'openai-compatible',
+  base_url TEXT NOT NULL,
+  api_key TEXT DEFAULT '',
+  model TEXT NOT NULL,
+  temperature REAL DEFAULT 0.2,
+  max_tokens INTEGER DEFAULT 4096,
+  timeout_ms INTEGER DEFAULT 60000,
+  extra_system_prompt TEXT DEFAULT '',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_feedback (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  track_key TEXT NOT NULL,
+  hash TEXT DEFAULT '',
+  mix_id TEXT DEFAULT '',
+  name TEXT NOT NULL,
+  singers_json TEXT DEFAULT '[]',
+  assigned_playlists_json TEXT NOT NULL,
+  source TEXT DEFAULT 'manual',
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_runs (
+  run_id TEXT PRIMARY KEY,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER DEFAULT 0,
+  status TEXT NOT NULL,
+  liked_count_before INTEGER DEFAULT 0,
+  liked_count_after INTEGER DEFAULT 0,
+  planned_remove INTEGER DEFAULT 0,
+  actual_remove INTEGER DEFAULT 0,
+  planned_add INTEGER DEFAULT 0,
+  actual_add INTEGER DEFAULT 0,
+  summary_json TEXT DEFAULT '{}',
+  error TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS sync_run_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  list_id TEXT NOT NULL,
+  list_name TEXT NOT NULL,
+  track_key TEXT NOT NULL,
+  track_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  error TEXT DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_run_items_run_id ON sync_run_items(run_id);
+CREATE INDEX IF NOT EXISTS idx_user_feedback_track_key ON user_feedback(track_key);
+`;
+
+function safeParse(str, fallback) {
+  if (!str) return fallback;
+  try {
+    return JSON.parse(str);
+  } catch {
+    return fallback;
+  }
+}
+
+export class PluginDatabase {
+  constructor(ctx) {
+    this.ctx = ctx;
+    this.db = null;
+  }
+
+  async open() {
+    if (this.db) return this.db;
+    const handle = await this.ctx.sqlite.open({ name: DB_NAME });
+    if (!handle?.ok) {
+      throw new Error(handle?.error || '无法打开插件 SQLite 数据库');
+    }
+    this.db = handle;
+    const execRes = await this.db.exec(SCHEMA_SQL);
+    if (!execRes?.ok) {
+      throw new Error(execRes?.error || '初始化插件数据库表结构失败');
+    }
+    await this._ensureDefaultLlmProfile();
+    return this.db;
+  }
+
+  async close() {
+    if (!this.db) return;
+    try {
+      await this.db.close();
+    } finally {
+      this.db = null;
+    }
+  }
+
+  async _ensureOpen() {
+    if (!this.db) await this.open();
+  }
+
+  async _execTxChunked(statements, chunkSize = 400) {
+    await this._ensureOpen();
+    for (let i = 0; i < statements.length; i += chunkSize) {
+      const slice = statements.slice(i, i + chunkSize);
+      const res = await this.db.transaction(slice);
+      if (!res?.ok) {
+        throw new Error(res?.error || 'SQLite 事务写入失败');
+      }
+    }
+  }
+
+  async _ensureDefaultLlmProfile() {
+    const res = await this.db.all('SELECT id FROM llm_profiles', [], { limit: 100 });
+    if (res?.ok && res.rows.length === 0) {
+      await this.saveLlmProfile(DEFAULT_LLM_PROFILE);
+    }
+  }
+
+  // ---------- KV & Settings ----------
+
+  async getKv(key, fallback = null) {
+    await this._ensureOpen();
+    const res = await this.db.get('SELECT value_json FROM kv_store WHERE key = ?', [key]);
+    if (!res?.ok || !res.row) return fallback;
+    return safeParse(res.row.value_json, fallback);
+  }
+
+  async setKv(key, value) {
+    await this._ensureOpen();
+    const res = await this.db.run(
+      `INSERT INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      [key, JSON.stringify(value), Date.now()]
+    );
+    if (!res?.ok) throw new Error(res?.error || `保存配置 ${key} 失败`);
+  }
+
+  async getSettings() {
+    const saved = await this.getKv('settings', {});
+    return { ...DEFAULT_SETTINGS, ...(saved || {}) };
+  }
+
+  async saveSettings(partial) {
+    const current = await this.getSettings();
+    const next = { ...current, ...partial };
+    await this.setKv('settings', next);
+    return next;
+  }
+
+  async getLastLikedCount() {
+    const val = await this.getKv('last_liked_count', null);
+    return typeof val === 'number' ? val : null;
+  }
+
+  async setLastLikedCount(count) {
+    await this.setKv('last_liked_count', Number(count) || 0);
+  }
+
+  // ---------- Playlist Profiles ----------
+
+  async getPlaylistProfiles() {
+    await this._ensureOpen();
+    const res = await this.db.all('SELECT * FROM playlist_profiles ORDER BY name ASC', [], { limit: 500 });
+    if (!res?.ok) return [];
+    return res.rows.map((r) => ({
+      listId: String(r.list_id),
+      globalId: String(r.global_id || ''),
+      name: String(r.name),
+      dimensionGroup: String(r.dimension_group || 'scene'),
+      isExclusive: Boolean(r.is_exclusive),
+      enabled: Boolean(r.enabled),
+      description: String(r.description || ''),
+      keywords: safeParse(r.keywords_json, []),
+      excludeKeywords: safeParse(r.exclude_keywords_json, []),
+      pinnedTracks: safeParse(r.pinned_tracks_json, []),
+      lastCount: Number(r.last_count || 0),
+      updatedAt: Number(r.updated_at || 0),
+    }));
+  }
+
+  async upsertPlaylistProfile(profile) {
+    await this._ensureOpen();
+    const now = Date.now();
+    const res = await this.db.run(
+      `INSERT INTO playlist_profiles (
+        list_id, global_id, name, dimension_group, is_exclusive, enabled,
+        description, keywords_json, exclude_keywords_json, pinned_tracks_json,
+        last_count, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(list_id) DO UPDATE SET
+        global_id = excluded.global_id,
+        name = excluded.name,
+        dimension_group = excluded.dimension_group,
+        is_exclusive = excluded.is_exclusive,
+        enabled = excluded.enabled,
+        description = excluded.description,
+        keywords_json = excluded.keywords_json,
+        exclude_keywords_json = excluded.exclude_keywords_json,
+        pinned_tracks_json = excluded.pinned_tracks_json,
+        last_count = excluded.last_count,
+        updated_at = excluded.updated_at`,
+      [
+        String(profile.listId),
+        String(profile.globalId || ''),
+        String(profile.name),
+        String(profile.dimensionGroup || 'scene'),
+        profile.isExclusive ? 1 : 0,
+        profile.enabled === false ? 0 : 1,
+        String(profile.description || ''),
+        JSON.stringify(profile.keywords || []),
+        JSON.stringify(profile.excludeKeywords || []),
+        JSON.stringify(profile.pinnedTracks || []),
+        Number(profile.lastCount || 0),
+        now,
+      ]
+    );
+    if (!res?.ok) throw new Error(res?.error || `保存歌单画像 ${profile.name} 失败`);
+  }
+
+  /**
+   * 将云端实时拉取到的【AI】歌单与本地画像合并：
+   * - 已有画像保留用户自定义设置（维度、独占、描述、置顶曲目等），仅同步名称与数量；
+   * - 新发现歌单优先套用 KNOWN_PLAYLIST_PRESETS，其次按名称启发式猜测（含 80/90/00 -> era）；
+   * - 若年代歌单尚未锁定置顶曲目，自动记录当前前 N 首（默认 3 首）为初始置顶曲目。
+   */
+  async syncPlaylistProfilesFromRemote(remotePlaylists, defaultEraPinCount = 3) {
+    const existingList = await this.getPlaylistProfiles();
+    const byId = new Map(existingList.map((p) => [String(p.listId), p]));
+    const merged = [];
+
+    for (const rp of remotePlaylists) {
+      const id = String(rp.listId);
+      const old = byId.get(id);
+      const preset = KNOWN_PLAYLIST_PRESETS[rp.name] || null;
+      const inferredGroup = preset
+        ? preset.dimensionGroup
+        : /(?:80|90|00|10)后|年代|怀旧/.test(rp.name)
+          ? 'era'
+          : 'scene';
+
+      let pinnedTracks = old?.pinnedTracks || [];
+      const targetPinCount = preset?.pinCount ?? (inferredGroup === 'era' ? defaultEraPinCount : 0);
+      if (pinnedTracks.length === 0 && targetPinCount > 0 && Array.isArray(rp.tracks) && rp.tracks.length > 0) {
+        pinnedTracks = rp.tracks.slice(0, targetPinCount).map((t) => ({
+          trackKey: t.trackKey,
+          hash: t.hash,
+          mixId: t.mixId,
+          name: t.name,
+        }));
+      }
+
+      const profile = {
+        listId: id,
+        globalId: rp.globalId || old?.globalId || '',
+        name: rp.name,
+        dimensionGroup: old ? old.dimensionGroup : inferredGroup,
+        isExclusive: old ? old.isExclusive : Boolean(preset?.isExclusive),
+        enabled: old ? old.enabled : true,
+        description: old && old.description ? old.description : (preset?.description || ''),
+        keywords: old && old.keywords?.length ? old.keywords : (preset?.keywords || []),
+        excludeKeywords: old?.excludeKeywords || [],
+        pinnedTracks,
+        lastCount: rp.tracks ? rp.tracks.length : Number(rp.count || 0),
+        isNewDiscovered: !old,
+      };
+      await this.upsertPlaylistProfile(profile);
+      merged.push(profile);
+    }
+
+    return merged;
+  }
+
+  // ---------- Track Features & Album Cache ----------
+
+  async getAllTrackFeatures() {
+    await this._ensureOpen();
+    const res = await this.db.all('SELECT * FROM track_features', [], { limit: 5000 });
+    if (!res?.ok) return new Map();
+    const map = new Map();
+    for (const r of res.rows) {
+      map.set(r.track_key, {
+        trackKey: r.track_key,
+        hash: r.hash || '',
+        mixId: r.mix_id || '',
+        audioId: r.audio_id || '',
+        name: r.name,
+        singers: safeParse(r.singers_json, []),
+        albumId: r.album_id || '',
+        albumName: r.album_name || '',
+        bpm: Number(r.bpm || 0),
+        bpmType: Number(r.bpm_type || 0),
+        timelen: Number(r.timelen || 0),
+        publishDate: r.publish_date || '',
+        rawLang: r.raw_lang || '',
+        detectedLang: r.detected_lang || '',
+        genreTags: safeParse(r.genre_tags_json, {}),
+        versionTags: safeParse(r.version_tags_json, []),
+        lyricSummary: r.lyric_summary || '',
+        updatedAt: Number(r.updated_at || 0),
+      });
+    }
+    return map;
+  }
+
+  async upsertTrackFeaturesBatch(featuresList) {
+    if (!featuresList.length) return;
+    const now = Date.now();
+    const stmts = featuresList.map((f) => ({
+      sql: `INSERT INTO track_features (
+        track_key, hash, mix_id, audio_id, name, singers_json, album_id, album_name,
+        bpm, bpm_type, timelen, publish_date, raw_lang, detected_lang,
+        genre_tags_json, version_tags_json, lyric_summary, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(track_key) DO UPDATE SET
+        hash = excluded.hash,
+        mix_id = excluded.mix_id,
+        audio_id = excluded.audio_id,
+        name = excluded.name,
+        singers_json = excluded.singers_json,
+        album_id = excluded.album_id,
+        album_name = excluded.album_name,
+        bpm = excluded.bpm,
+        bpm_type = excluded.bpm_type,
+        timelen = excluded.timelen,
+        publish_date = excluded.publish_date,
+        raw_lang = excluded.raw_lang,
+        detected_lang = excluded.detected_lang,
+        genre_tags_json = excluded.genre_tags_json,
+        version_tags_json = excluded.version_tags_json,
+        lyric_summary = CASE WHEN excluded.lyric_summary != '' THEN excluded.lyric_summary ELSE track_features.lyric_summary END,
+        updated_at = excluded.updated_at`,
+      params: [
+        String(f.trackKey),
+        String(f.hash || ''),
+        String(f.mixId || ''),
+        String(f.audioId || ''),
+        String(f.name || ''),
+        JSON.stringify(f.singers || []),
+        String(f.albumId || ''),
+        String(f.albumName || ''),
+        Number(f.bpm || 0),
+        Number(f.bpmType || 0),
+        Number(f.timelen || 0),
+        String(f.publishDate || ''),
+        String(f.rawLang || ''),
+        String(f.detectedLang || ''),
+        JSON.stringify(f.genreTags || {}),
+        JSON.stringify(f.versionTags || []),
+        String(f.lyricSummary || ''),
+        now,
+      ],
+    }));
+    await this._execTxChunked(stmts);
+  }
+
+  async getAlbumCacheMap() {
+    await this._ensureOpen();
+    const res = await this.db.all('SELECT album_id, album_name, intro, updated_at FROM album_cache', [], { limit: 5000 });
+    const map = new Map();
+    if (!res?.ok) return map;
+    for (const r of res.rows) {
+      map.set(String(r.album_id), {
+        albumId: String(r.album_id),
+        albumName: String(r.album_name || ''),
+        intro: String(r.intro || ''),
+        updatedAt: Number(r.updated_at || 0),
+      });
+    }
+    return map;
+  }
+
+  async upsertAlbumCacheBatch(albums) {
+    if (!albums.length) return;
+    const now = Date.now();
+    const stmts = albums.map((a) => ({
+      sql: `INSERT INTO album_cache (album_id, album_name, intro, updated_at) VALUES (?, ?, ?, ?)
+            ON CONFLICT(album_id) DO UPDATE SET album_name = excluded.album_name, intro = excluded.intro, updated_at = excluded.updated_at`,
+      params: [String(a.albumId), String(a.albumName || ''), String(a.intro || ''), now],
+    }));
+    await this._execTxChunked(stmts);
+  }
+
+  // ---------- Ignored Tracks ----------
+
+  async getIgnoredTracks() {
+    await this._ensureOpen();
+    const res = await this.db.all('SELECT * FROM ignored_tracks ORDER BY created_at DESC', [], { limit: 2000 });
+    if (!res?.ok) return [];
+    return res.rows.map((r) => ({
+      trackKey: r.track_key,
+      hash: r.hash || '',
+      mixId: r.mix_id || '',
+      name: r.name,
+      reason: r.reason || '',
+      createdAt: Number(r.created_at || 0),
+    }));
+  }
+
+  async addIgnoredTrack(track, reason = '用户标记仅留我喜欢') {
+    await this._ensureOpen();
+    const res = await this.db.run(
+      `INSERT INTO ignored_tracks (track_key, hash, mix_id, name, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(track_key) DO UPDATE SET name = excluded.name, reason = excluded.reason`,
+      [String(track.trackKey), String(track.hash || ''), String(track.mixId || ''), String(track.name || ''), String(reason || ''), Date.now()]
+    );
+    if (!res?.ok) throw new Error(res?.error || '添加永久忽略失败');
+  }
+
+  async removeIgnoredTrack(trackKey) {
+    await this._ensureOpen();
+    const res = await this.db.run('DELETE FROM ignored_tracks WHERE track_key = ?', [String(trackKey)]);
+    if (!res?.ok) throw new Error(res?.error || '移出忽略清单失败');
+  }
+
+  // ---------- LLM Profiles ----------
+
+  async getLlmProfiles() {
+    await this._ensureOpen();
+    const res = await this.db.all('SELECT * FROM llm_profiles ORDER BY updated_at DESC', [], { limit: 100 });
+    if (!res?.ok) return [];
+    return res.rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      providerType: r.provider_type || 'openai-compatible',
+      baseUrl: r.base_url,
+      apiKey: r.api_key || '',
+      model: r.model,
+      temperature: Number(r.temperature ?? 0.2),
+      maxTokens: Number(r.max_tokens ?? 4096),
+      timeoutMs: Number(r.timeout_ms ?? 60000),
+      extraSystemPrompt: r.extra_system_prompt || '',
+      updatedAt: Number(r.updated_at || 0),
+    }));
+  }
+
+  async saveLlmProfile(profile) {
+    await this._ensureOpen();
+    const res = await this.db.run(
+      `INSERT INTO llm_profiles (
+        id, name, provider_type, base_url, api_key, model,
+        temperature, max_tokens, timeout_ms, extra_system_prompt, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        provider_type = excluded.provider_type,
+        base_url = excluded.base_url,
+        api_key = excluded.api_key,
+        model = excluded.model,
+        temperature = excluded.temperature,
+        max_tokens = excluded.max_tokens,
+        timeout_ms = excluded.timeout_ms,
+        extra_system_prompt = excluded.extra_system_prompt,
+        updated_at = excluded.updated_at`,
+      [
+        String(profile.id),
+        String(profile.name || profile.model || '未命名模型'),
+        String(profile.providerType || 'openai-compatible'),
+        String(profile.baseUrl || '').trim(),
+        String(profile.apiKey || '').trim(),
+        String(profile.model || '').trim(),
+        Number(profile.temperature ?? 0.2),
+        Number(profile.maxTokens ?? 4096),
+        Number(profile.timeoutMs ?? 60000),
+        String(profile.extraSystemPrompt || ''),
+        Date.now(),
+      ]
+    );
+    if (!res?.ok) throw new Error(res?.error || '保存大模型配置失败');
+  }
+
+  async deleteLlmProfile(id) {
+    await this._ensureOpen();
+    await this.db.run('DELETE FROM llm_profiles WHERE id = ?', [String(id)]);
+  }
+
+  // ---------- User Feedback & Sync Logs ----------
+
+  async recordUserFeedbackBatch(entries) {
+    if (!entries.length) return;
+    const now = Date.now();
+    const stmts = entries.map((e) => ({
+      sql: `INSERT INTO user_feedback (track_key, hash, mix_id, name, singers_json, assigned_playlists_json, source, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: [
+        String(e.trackKey),
+        String(e.hash || ''),
+        String(e.mixId || ''),
+        String(e.name || ''),
+        JSON.stringify(e.singers || []),
+        JSON.stringify(e.assignedPlaylists || []),
+        String(e.source || 'manual'),
+        now,
+      ],
+    }));
+    await this._execTxChunked(stmts);
+  }
+
+  async getRecentFeedback(limit = 500) {
+    await this._ensureOpen();
+    const res = await this.db.all('SELECT * FROM user_feedback ORDER BY id DESC', [], { limit });
+    if (!res?.ok) return [];
+    return res.rows.map((r) => ({
+      id: r.id,
+      trackKey: r.track_key,
+      hash: r.hash || '',
+      mixId: r.mix_id || '',
+      name: r.name,
+      singers: safeParse(r.singers_json, []),
+      assignedPlaylists: safeParse(r.assigned_playlists_json, []),
+      source: r.source || 'manual',
+      createdAt: Number(r.created_at || 0),
+    }));
+  }
+
+  async createSyncRun(run) {
+    await this._ensureOpen();
+    await this.db.run(
+      `INSERT INTO sync_runs (
+        run_id, started_at, finished_at, status, liked_count_before, liked_count_after,
+        planned_remove, actual_remove, planned_add, actual_add, summary_json, error
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        run.runId,
+        run.startedAt,
+        run.finishedAt || 0,
+        run.status || 'running',
+        Number(run.likedCountBefore || 0),
+        Number(run.likedCountAfter || 0),
+        Number(run.plannedRemove || 0),
+        Number(run.actualRemove || 0),
+        Number(run.plannedAdd || 0),
+        Number(run.actualAdd || 0),
+        JSON.stringify(run.summary || {}),
+        String(run.error || ''),
+      ]
+    );
+  }
+
+  async finishSyncRun(runId, patch) {
+    await this._ensureOpen();
+    await this.db.run(
+      `UPDATE sync_runs SET
+        finished_at = ?, status = ?, liked_count_after = ?,
+        actual_remove = ?, actual_add = ?, summary_json = ?, error = ?
+       WHERE run_id = ?`,
+      [
+        Date.now(),
+        patch.status || 'completed',
+        Number(patch.likedCountAfter || 0),
+        Number(patch.actualRemove || 0),
+        Number(patch.actualAdd || 0),
+        JSON.stringify(patch.summary || {}),
+        String(patch.error || ''),
+        runId,
+      ]
+    );
+  }
+
+  async appendSyncRunItems(items) {
+    if (!items.length) return;
+    const now = Date.now();
+    const stmts = items.map((item) => ({
+      sql: `INSERT INTO sync_run_items (run_id, action, list_id, list_name, track_key, track_json, status, error, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: [
+        String(item.runId),
+        String(item.action),
+        String(item.listId),
+        String(item.listName),
+        String(item.trackKey),
+        JSON.stringify(item.track || {}),
+        String(item.status || 'ok'),
+        String(item.error || ''),
+        now,
+      ],
+    }));
+    await this._execTxChunked(stmts);
+  }
+
+  async getSyncRuns(limit = 30) {
+    await this._ensureOpen();
+    const res = await this.db.all('SELECT * FROM sync_runs ORDER BY started_at DESC', [], { limit });
+    if (!res?.ok) return [];
+    return res.rows.map((r) => ({
+      runId: r.run_id,
+      startedAt: Number(r.started_at),
+      finishedAt: Number(r.finished_at),
+      status: r.status,
+      likedCountBefore: Number(r.liked_count_before),
+      likedCountAfter: Number(r.liked_count_after),
+      plannedRemove: Number(r.planned_remove),
+      actualRemove: Number(r.actual_remove),
+      plannedAdd: Number(r.planned_add),
+      actualAdd: Number(r.actual_add),
+      summary: safeParse(r.summary_json, {}),
+      error: r.error || '',
+    }));
+  }
+
+  async getSyncRunItems(runId) {
+    await this._ensureOpen();
+    const res = await this.db.all(
+      'SELECT * FROM sync_run_items WHERE run_id = ? ORDER BY id ASC',
+      [String(runId)],
+      { limit: 5000 }
+    );
+    if (!res?.ok) return [];
+    return res.rows.map((r) => ({
+      id: r.id,
+      runId: r.run_id,
+      action: r.action,
+      listId: r.list_id,
+      listName: r.list_name,
+      trackKey: r.track_key,
+      track: safeParse(r.track_json, {}),
+      status: r.status,
+      error: r.error || '',
+      createdAt: Number(r.created_at),
+    }));
+  }
+}
