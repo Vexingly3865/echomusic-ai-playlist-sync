@@ -281,29 +281,62 @@ export class PluginDatabase {
 
   /**
    * 将云端实时拉取到的【AI】歌单与本地画像合并：
-   * - 已有画像保留用户自定义设置（维度、独占、描述、置顶曲目等），仅同步名称与数量；
-   * - 新发现歌单优先套用 KNOWN_PLAYLIST_PRESETS，其次按名称启发式猜测（含 80/90/00 -> era）；
-   * - 若年代歌单尚未锁定置顶曲目，自动记录当前前 N 首（默认 3 首）为初始置顶曲目。
+   * - 全部维度、独占特性均从歌单名与歌单间曲目重合度自动推导，无需用户手动配置语义或提示词；
+   * - 若某歌单曲目数 >= 3 且与其他所有【AI】歌单的重合率 < 5%（例如独立专题歌单），自动识别为独占歌单；
+   * - 若年代歌单尚未锁定置顶曲目，自动记录当前前 N 首（默认 3 首）为置顶代表曲。
    */
   async syncPlaylistProfilesFromRemote(remotePlaylists, defaultEraPinCount = 3) {
     const existingList = await this.getPlaylistProfiles();
     const byId = new Map(existingList.map((p) => [String(p.listId), p]));
+
+    // 预计算每张歌单的曲目 key 集合，用于自动推断独占歌单
+    const trackKeySets = new Map();
+    for (const rp of remotePlaylists) {
+      const set = new Set();
+      for (const t of rp.tracks || []) {
+        if (t.mixId) set.add(`mx:${t.mixId}`);
+        if (t.hash) set.add(`hash:${t.hash}`);
+      }
+      trackKeySets.set(String(rp.listId), set);
+    }
+
     const merged = [];
 
     for (const rp of remotePlaylists) {
       const id = String(rp.listId);
       const old = byId.get(id);
       const preset = KNOWN_PLAYLIST_PRESETS[rp.name] || null;
-      const inferredGroup = preset
-        ? preset.dimensionGroup
-        : /(?:80|90|00|10)后|年代|怀旧/.test(rp.name)
-          ? 'era'
-          : 'scene';
+      const tracks = rp.tracks || [];
+
+      // 自动推断独占性：曲目 >= 3 且在多歌单场景下与其他歌单几乎零重合（< 5%）
+      let autoExclusive = false;
+      if (remotePlaylists.length >= 2 && tracks.length >= 3) {
+        let overlapped = 0;
+        for (const t of tracks) {
+          const hitOther = remotePlaylists.some((other) => {
+            if (String(other.listId) === id) return false;
+            const oSet = trackKeySets.get(String(other.listId));
+            return (t.mixId && oSet.has(`mx:${t.mixId}`)) || (t.hash && oSet.has(`hash:${t.hash}`));
+          });
+          if (hitOther) overlapped++;
+        }
+        if (overlapped / tracks.length < 0.05) {
+          autoExclusive = true;
+        }
+      }
+
+      const inferredGroup = autoExclusive
+        ? 'exclusive'
+        : preset
+          ? preset.dimensionGroup
+          : /(?:80|90|00|10)后|年代|怀旧/.test(rp.name)
+            ? 'era'
+            : 'scene';
 
       let pinnedTracks = old?.pinnedTracks || [];
       const targetPinCount = preset?.pinCount ?? (inferredGroup === 'era' ? defaultEraPinCount : 0);
-      if (pinnedTracks.length === 0 && targetPinCount > 0 && Array.isArray(rp.tracks) && rp.tracks.length > 0) {
-        pinnedTracks = rp.tracks.slice(0, targetPinCount).map((t) => ({
+      if (pinnedTracks.length === 0 && targetPinCount > 0 && tracks.length > 0) {
+        pinnedTracks = tracks.slice(0, targetPinCount).map((t) => ({
           trackKey: t.trackKey,
           hash: t.hash,
           mixId: t.mixId,
@@ -311,18 +344,23 @@ export class PluginDatabase {
         }));
       }
 
+      const bpms = tracks.map((t) => Number(t.bpm || 0)).filter((b) => b > 30 && b < 260);
+      const avgBpm = bpms.length ? Math.round(bpms.reduce((a, b) => a + b, 0) / bpms.length) : 0;
+
       const profile = {
         listId: id,
         globalId: rp.globalId || old?.globalId || '',
         name: rp.name,
-        dimensionGroup: old ? old.dimensionGroup : inferredGroup,
-        isExclusive: old ? old.isExclusive : Boolean(preset?.isExclusive),
-        enabled: old ? old.enabled : true,
-        description: old && old.description ? old.description : (preset?.description || ''),
-        keywords: old && old.keywords?.length ? old.keywords : (preset?.keywords || []),
-        excludeKeywords: old?.excludeKeywords || [],
+        dimensionGroup: inferredGroup,
+        isExclusive: autoExclusive,
+        enabled: true,
+        description: '',
+        keywords: [],
+        excludeKeywords: [],
         pinnedTracks,
-        lastCount: rp.tracks ? rp.tracks.length : Number(rp.count || 0),
+        lastCount: tracks.length,
+        avgBpm,
+        sampleTracks: tracks.slice(0, 8).map((t) => t.name),
         isNewDiscovered: !old,
       };
       await this.upsertPlaylistProfile(profile);

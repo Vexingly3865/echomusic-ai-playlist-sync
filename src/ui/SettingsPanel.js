@@ -1,4 +1,4 @@
-import { DEFAULT_LLM_PROFILE, DIMENSION_LABELS } from '../constants.js';
+import { DEFAULT_LLM_PROFILE } from '../constants.js';
 
 export function createSettingsPanel(ctx, service) {
   const { defineComponent, ref, reactive, computed, onMounted, h } = ctx.vue;
@@ -36,7 +36,6 @@ export function createSettingsPanel(ctx, service) {
 
       const llmProfiles = ref([]);
       const editingLlm = reactive({ ...DEFAULT_LLM_PROFILE });
-      const playlistProfiles = ref([]);
       const ignoredTracks = ref([]);
 
       const loadCachedModels = async (profileId) => {
@@ -65,7 +64,6 @@ export function createSettingsPanel(ctx, service) {
             DEFAULT_LLM_PROFILE;
           Object.assign(editingLlm, active);
           await loadCachedModels(editingLlm.id);
-          playlistProfiles.value = await service.db.getPlaylistProfiles();
           ignoredTracks.value = await service.db.getIgnoredTracks();
         } finally {
           loading.value = false;
@@ -143,12 +141,9 @@ export function createSettingsPanel(ctx, service) {
       const handleSaveAll = async () => {
         saving.value = true;
         try {
-          await service.db.saveLlmProfile({ ...editingLlm, temperature: DEFAULT_LLM_PROFILE.temperature });
+          await service.db.saveLlmProfile({ ...editingLlm, temperature: DEFAULT_LLM_PROFILE.temperature, extraSystemPrompt: '' });
           await service.db.saveSettings({ ...settings });
           service.kugou.updateSettings({ ...settings });
-          for (const pl of playlistProfiles.value) {
-            await service.db.upsertPlaylistProfile(pl);
-          }
           llmProfiles.value = await service.db.getLlmProfiles();
           ctx.toast.success('全部设置已保存');
         } catch (err) {
@@ -424,19 +419,7 @@ export function createSettingsPanel(ctx, service) {
               }),
             ]),
 
-            // 2.5 补充提示词
-            h('div', { class: 'aips-field aips-mt-12' }, [
-              h('label', { class: 'aips-label' }, '补充分类提示词（可选，追加到 System Prompt）'),
-              h('textarea', {
-                class: 'aips-textarea',
-                rows: 2,
-                placeholder: '例如：粤语老歌优先进 80/90 后；周杰伦快歌同时进运动和游戏...',
-                value: editingLlm.extraSystemPrompt,
-                onInput: (e) => (editingLlm.extraSystemPrompt = e.target.value),
-              }),
-            ]),
-
-            // 2.6 底部测试栏
+            // 2.5 底部测试栏
             h('div', { class: 'aips-card-footer' }, [
               h('div', { class: 'aips-row-gap' }, [
                 h(
@@ -464,81 +447,7 @@ export function createSettingsPanel(ctx, service) {
             ]),
           ]),
 
-          // 3. 歌单维度、独占、置顶与语义定义
-          h('section', { class: 'aips-card' }, [
-            h('div', { class: 'aips-section-head' }, [
-              h('h3', { class: 'aips-title' }, `【AI】歌单维度与语义配置（${playlistProfiles.value.length} 张）`),
-              h('span', { class: 'aips-text-xs aips-muted' }, '控制多维度覆盖、独占互斥及大模型理解标准'),
-            ]),
-            playlistProfiles.value.length === 0
-              ? h('p', { class: 'aips-muted aips-text-sm' }, '尚未扫描到歌单画像，请先在插件主页点击一次「扫描变更」。')
-              : h(
-                  'div',
-                  { class: 'aips-stack' },
-                  playlistProfiles.value.map((pl) =>
-                    h('div', { class: 'aips-subcard', key: pl.listId }, [
-                      h('div', { class: 'aips-subcard-top' }, [
-                        h('div', { class: 'aips-row-gap' }, [
-                          h('strong', { class: 'aips-text-sm' }, pl.name),
-                          h('span', { class: 'aips-badge aips-badge-muted' }, `${pl.lastCount} 首`),
-                        ]),
-                        h('div', { class: 'aips-row-gap' }, [
-                          h(
-                            'select',
-                            {
-                              class: 'aips-input aips-input-sm',
-                              value: pl.isExclusive ? 'exclusive' : pl.dimensionGroup,
-                              onChange: (e) => {
-                                const v = e.target.value;
-                                pl.isExclusive = v === 'exclusive';
-                                pl.dimensionGroup = v;
-                              },
-                            },
-                            Object.entries(DIMENSION_LABELS).map(([k, label]) => h('option', { value: k }, label))
-                          ),
-                          h('label', { class: 'aips-checkbox-inline' }, [
-                            h('input', {
-                              type: 'checkbox',
-                              checked: pl.enabled !== false,
-                              onChange: (e) => (pl.enabled = e.target.checked),
-                            }),
-                            '参与同步',
-                          ]),
-                        ]),
-                      ]),
-                      h('input', {
-                        class: 'aips-input aips-mt-8',
-                        placeholder: '自然语言语义定义（供大模型理解此歌单收录标准）',
-                        value: pl.description,
-                        onInput: (e) => (pl.description = e.target.value),
-                      }),
-                      h('div', { class: 'aips-form-grid aips-mt-8' }, [
-                        h('input', {
-                          class: 'aips-input aips-input-sm',
-                          style: 'width: 100%;',
-                          placeholder: '强关键词（逗号分隔，命中即优先归入该歌单）',
-                          value: (pl.keywords || []).join(', '),
-                          onInput: (e) => {
-                            pl.keywords = e.target.value
-                              .split(/[,，]/)
-                              .map((s) => s.trim())
-                              .filter(Boolean);
-                          },
-                        }),
-                        h(
-                          'div',
-                          { class: 'aips-text-xs aips-muted aips-flex-center' },
-                          pl.pinnedTracks?.length
-                            ? `已锁定开头置顶 ${pl.pinnedTracks.length} 首：${pl.pinnedTracks.map((t) => t.name).join(' / ')}`
-                            : '未锁定置顶曲目'
-                        ),
-                      ]),
-                    ])
-                  )
-                ),
-          ]),
-
-          // 4. 同步安全与基础参数
+          // 3. 同步安全与基础参数
           h('section', { class: 'aips-card' }, [
             h('div', { class: 'aips-section-head' }, [
               h('h3', { class: 'aips-title' }, '同步安全与高级参数'),

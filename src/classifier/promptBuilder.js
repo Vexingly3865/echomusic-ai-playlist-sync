@@ -22,36 +22,40 @@ export function buildClassificationMessages({
   const playlistLines = [];
   for (const [dim, list] of byDim) {
     const dimLabel = DIMENSION_LABELS[dim] || dim;
-    playlistLines.push(`### ${dimLabel}${dim === 'exclusive' ? '（互斥独占：命中后不得再选其他任何歌单）' : '（普通维度：同维度可多选；非独占歌曲必须覆盖每个普通维度）'}`);
+    playlistLines.push(`### ${dimLabel}${dim === 'exclusive' ? '（互斥独占：命中后不得再选其他任何歌单）' : '（普通维度：同维度可多选；非独占歌曲应覆盖每个普通维度）'}`);
     for (const p of list) {
-      playlistLines.push(`- **${p.name}**：${p.description || '按歌单名称语义归类'}`);
+      const meta = [];
+      if (p.lastCount) meta.push(`现有 ${p.lastCount} 首`);
+      if (p.avgBpm) meta.push(`平均 BPM ${p.avgBpm}`);
+      const samples = Array.isArray(p.sampleTracks) && p.sampleTracks.length
+        ? `；代表曲目：${p.sampleTracks.slice(0, 8).join(' / ')}`
+        : '';
+      const desc = p.description ? `；说明：${p.description}` : '';
+      playlistLines.push(`- **${p.name}**${meta.length ? `（${meta.join('，')}）` : ''}${samples}${desc}`);
     }
   }
 
   const allowedNames = enabledProfiles.map((p) => p.name);
 
   const systemPrompt = [
-    '你是一个专业的私人音乐歌单分类助手。请严格根据用户的个人歌单体系、语义定义以及用户历史已分类参考样例，为待分类歌曲分配最合适的歌单。',
+    '你是一个专业的私人音乐歌单分类助手。请直接根据用户的现有歌单名称、每个歌单已有的代表曲目风格，以及每首歌附带的个人历史相似曲目（similarHistory），自行把握用户的分类维度、语义边界和听歌品味，为待分类歌曲分配最合适的歌单。',
     '',
-    '## 目标歌单体系',
+    '## 目标歌单列表（由系统动态发现）',
     ...playlistLines,
     '',
-    '## 强制分类规则',
+    '## 分类原则',
     `1. 返回的每个歌单名必须严格出自以下白名单：${JSON.stringify(allowedNames)}。`,
-    '2. **独占互斥规则**：若某首歌属于独占歌单，只返回该独占歌单，禁止同时返回任何场景或年代歌单。',
-    '3. **多维度覆盖规则**：对于非独占歌曲，必须覆盖其缺失的每一个普通维度（例如同时给出至少 1 个场景歌单 + 至少 1 个年代歌单）；同一维度内允许跨类多选。',
-    '4. **年代判定规则**：80后/90后/00后按「原曲走红与传唱/翻红年代及受众熟悉度」判断，切勿被重录版/精选集/Live 版的新发行年份误导；跨代流行或近年翻红的老歌可同时选多个年代。',
-    '5. **版本感知规则**：同曲不同版本（如氛围版 vs 戏腔版、钢琴现场版 vs 原版、DJ/Remix 版）必须按该具体版本的实际编曲、节奏与氛围判断场景。',
-    '6. **对齐用户口味**：每首歌附带的 `similarHistory` 是用户本人曲库里最相似的历史歌曲及其实际归属，请高度参考用户的个人习惯。',
-    '7. 若存在某首已有部分歌单（`existingPlaylists`），只需重点补齐其 `missingDimensions`（也可以补充确认）。',
-    extraSystemPrompt ? `\n## 用户补充说明\n${extraSystemPrompt}` : '',
+    '2. **独占互斥规则**：若某首歌属于独占歌单（如特定游戏/专题原声歌单），只返回该独占歌单，禁止同时返回任何场景或年代歌单。',
+    '3. **多维度覆盖规则**：对于非独占歌曲，应覆盖其缺失的每一个普通维度（例如同时给出至少 1 个场景歌单 + 至少 1 个年代歌单）；同一维度内允许跨类多选。',
+    '4. **年代判定规则**：年代类歌单按「原曲走红与传唱/翻红年代及各代听众熟悉度」判断，不要被重录版/精选集/Live 版的新发行年份误导；跨代流行或近年翻红的老歌可同时选多个年代。',
+    '5. **版本感知规则**：同曲不同版本（如氛围版 vs 戏腔版、钢琴现场版 vs 原版、DJ/Remix 版）按该具体版本的实际编曲、节奏与氛围判断。',
+    '6. **对齐用户品味**：高度参考 `similarHistory`（用户曲库里最相似的历史歌曲及其真实归属）和各歌单的代表曲目，保持与用户已有歌单高度一致的分类标准。',
+    '7. 若某首歌已有部分歌单（`existingPlaylists`），重点补齐其 `missingDimensions`。',
     '',
     '## 输出格式（严格 JSON，禁止输出多余解释文字）',
     '返回 JSON 对象：',
     '{"results":[{"id":"曲目id","playlists":["歌单名1","歌单名2"],"confidence":0.88,"reason":"简短中文理由(<=40字)","needsReview":false}]}',
-  ]
-    .filter((x) => x !== null && x !== undefined)
-    .join('\n');
+  ].join('\n');
 
   // 严格脱敏：仅包含公开曲目元数据与相似历史样例
   const payloadItems = items.map((entry, idx) => {

@@ -414,29 +414,62 @@ class PluginDatabase {
 
   /**
    * 将云端实时拉取到的【AI】歌单与本地画像合并：
-   * - 已有画像保留用户自定义设置（维度、独占、描述、置顶曲目等），仅同步名称与数量；
-   * - 新发现歌单优先套用 KNOWN_PLAYLIST_PRESETS，其次按名称启发式猜测（含 80/90/00 -> era）；
-   * - 若年代歌单尚未锁定置顶曲目，自动记录当前前 N 首（默认 3 首）为初始置顶曲目。
+   * - 全部维度、独占特性均从歌单名与歌单间曲目重合度自动推导，无需用户手动配置语义或提示词；
+   * - 若某歌单曲目数 >= 3 且与其他所有【AI】歌单的重合率 < 5%（例如独立专题歌单），自动识别为独占歌单；
+   * - 若年代歌单尚未锁定置顶曲目，自动记录当前前 N 首（默认 3 首）为置顶代表曲。
    */
   async syncPlaylistProfilesFromRemote(remotePlaylists, defaultEraPinCount = 3) {
     const existingList = await this.getPlaylistProfiles();
     const byId = new Map(existingList.map((p) => [String(p.listId), p]));
+
+    // 预计算每张歌单的曲目 key 集合，用于自动推断独占歌单
+    const trackKeySets = new Map();
+    for (const rp of remotePlaylists) {
+      const set = new Set();
+      for (const t of rp.tracks || []) {
+        if (t.mixId) set.add(`mx:${t.mixId}`);
+        if (t.hash) set.add(`hash:${t.hash}`);
+      }
+      trackKeySets.set(String(rp.listId), set);
+    }
+
     const merged = [];
 
     for (const rp of remotePlaylists) {
       const id = String(rp.listId);
       const old = byId.get(id);
       const preset = KNOWN_PLAYLIST_PRESETS[rp.name] || null;
-      const inferredGroup = preset
-        ? preset.dimensionGroup
-        : /(?:80|90|00|10)后|年代|怀旧/.test(rp.name)
-          ? 'era'
-          : 'scene';
+      const tracks = rp.tracks || [];
+
+      // 自动推断独占性：曲目 >= 3 且在多歌单场景下与其他歌单几乎零重合（< 5%）
+      let autoExclusive = false;
+      if (remotePlaylists.length >= 2 && tracks.length >= 3) {
+        let overlapped = 0;
+        for (const t of tracks) {
+          const hitOther = remotePlaylists.some((other) => {
+            if (String(other.listId) === id) return false;
+            const oSet = trackKeySets.get(String(other.listId));
+            return (t.mixId && oSet.has(`mx:${t.mixId}`)) || (t.hash && oSet.has(`hash:${t.hash}`));
+          });
+          if (hitOther) overlapped++;
+        }
+        if (overlapped / tracks.length < 0.05) {
+          autoExclusive = true;
+        }
+      }
+
+      const inferredGroup = autoExclusive
+        ? 'exclusive'
+        : preset
+          ? preset.dimensionGroup
+          : /(?:80|90|00|10)后|年代|怀旧/.test(rp.name)
+            ? 'era'
+            : 'scene';
 
       let pinnedTracks = old?.pinnedTracks || [];
       const targetPinCount = preset?.pinCount ?? (inferredGroup === 'era' ? defaultEraPinCount : 0);
-      if (pinnedTracks.length === 0 && targetPinCount > 0 && Array.isArray(rp.tracks) && rp.tracks.length > 0) {
-        pinnedTracks = rp.tracks.slice(0, targetPinCount).map((t) => ({
+      if (pinnedTracks.length === 0 && targetPinCount > 0 && tracks.length > 0) {
+        pinnedTracks = tracks.slice(0, targetPinCount).map((t) => ({
           trackKey: t.trackKey,
           hash: t.hash,
           mixId: t.mixId,
@@ -444,18 +477,23 @@ class PluginDatabase {
         }));
       }
 
+      const bpms = tracks.map((t) => Number(t.bpm || 0)).filter((b) => b > 30 && b < 260);
+      const avgBpm = bpms.length ? Math.round(bpms.reduce((a, b) => a + b, 0) / bpms.length) : 0;
+
       const profile = {
         listId: id,
         globalId: rp.globalId || old?.globalId || '',
         name: rp.name,
-        dimensionGroup: old ? old.dimensionGroup : inferredGroup,
-        isExclusive: old ? old.isExclusive : Boolean(preset?.isExclusive),
-        enabled: old ? old.enabled : true,
-        description: old && old.description ? old.description : (preset?.description || ''),
-        keywords: old && old.keywords?.length ? old.keywords : (preset?.keywords || []),
-        excludeKeywords: old?.excludeKeywords || [],
+        dimensionGroup: inferredGroup,
+        isExclusive: autoExclusive,
+        enabled: true,
+        description: '',
+        keywords: [],
+        excludeKeywords: [],
         pinnedTracks,
-        lastCount: rp.tracks ? rp.tracks.length : Number(rp.count || 0),
+        lastCount: tracks.length,
+        avgBpm,
+        sampleTracks: tracks.slice(0, 8).map((t) => t.name),
         isNewDiscovered: !old,
       };
       await this.upsertPlaylistProfile(profile);
@@ -2299,36 +2337,40 @@ function buildClassificationMessages({
   const playlistLines = [];
   for (const [dim, list] of byDim) {
     const dimLabel = DIMENSION_LABELS[dim] || dim;
-    playlistLines.push(`### ${dimLabel}${dim === 'exclusive' ? '（互斥独占：命中后不得再选其他任何歌单）' : '（普通维度：同维度可多选；非独占歌曲必须覆盖每个普通维度）'}`);
+    playlistLines.push(`### ${dimLabel}${dim === 'exclusive' ? '（互斥独占：命中后不得再选其他任何歌单）' : '（普通维度：同维度可多选；非独占歌曲应覆盖每个普通维度）'}`);
     for (const p of list) {
-      playlistLines.push(`- **${p.name}**：${p.description || '按歌单名称语义归类'}`);
+      const meta = [];
+      if (p.lastCount) meta.push(`现有 ${p.lastCount} 首`);
+      if (p.avgBpm) meta.push(`平均 BPM ${p.avgBpm}`);
+      const samples = Array.isArray(p.sampleTracks) && p.sampleTracks.length
+        ? `；代表曲目：${p.sampleTracks.slice(0, 8).join(' / ')}`
+        : '';
+      const desc = p.description ? `；说明：${p.description}` : '';
+      playlistLines.push(`- **${p.name}**${meta.length ? `（${meta.join('，')}）` : ''}${samples}${desc}`);
     }
   }
 
   const allowedNames = enabledProfiles.map((p) => p.name);
 
   const systemPrompt = [
-    '你是一个专业的私人音乐歌单分类助手。请严格根据用户的个人歌单体系、语义定义以及用户历史已分类参考样例，为待分类歌曲分配最合适的歌单。',
+    '你是一个专业的私人音乐歌单分类助手。请直接根据用户的现有歌单名称、每个歌单已有的代表曲目风格，以及每首歌附带的个人历史相似曲目（similarHistory），自行把握用户的分类维度、语义边界和听歌品味，为待分类歌曲分配最合适的歌单。',
     '',
-    '## 目标歌单体系',
+    '## 目标歌单列表（由系统动态发现）',
     ...playlistLines,
     '',
-    '## 强制分类规则',
+    '## 分类原则',
     `1. 返回的每个歌单名必须严格出自以下白名单：${JSON.stringify(allowedNames)}。`,
-    '2. **独占互斥规则**：若某首歌属于独占歌单，只返回该独占歌单，禁止同时返回任何场景或年代歌单。',
-    '3. **多维度覆盖规则**：对于非独占歌曲，必须覆盖其缺失的每一个普通维度（例如同时给出至少 1 个场景歌单 + 至少 1 个年代歌单）；同一维度内允许跨类多选。',
-    '4. **年代判定规则**：80后/90后/00后按「原曲走红与传唱/翻红年代及受众熟悉度」判断，切勿被重录版/精选集/Live 版的新发行年份误导；跨代流行或近年翻红的老歌可同时选多个年代。',
-    '5. **版本感知规则**：同曲不同版本（如氛围版 vs 戏腔版、钢琴现场版 vs 原版、DJ/Remix 版）必须按该具体版本的实际编曲、节奏与氛围判断场景。',
-    '6. **对齐用户口味**：每首歌附带的 `similarHistory` 是用户本人曲库里最相似的历史歌曲及其实际归属，请高度参考用户的个人习惯。',
-    '7. 若存在某首已有部分歌单（`existingPlaylists`），只需重点补齐其 `missingDimensions`（也可以补充确认）。',
-    extraSystemPrompt ? `\n## 用户补充说明\n${extraSystemPrompt}` : '',
+    '2. **独占互斥规则**：若某首歌属于独占歌单（如特定游戏/专题原声歌单），只返回该独占歌单，禁止同时返回任何场景或年代歌单。',
+    '3. **多维度覆盖规则**：对于非独占歌曲，应覆盖其缺失的每一个普通维度（例如同时给出至少 1 个场景歌单 + 至少 1 个年代歌单）；同一维度内允许跨类多选。',
+    '4. **年代判定规则**：年代类歌单按「原曲走红与传唱/翻红年代及各代听众熟悉度」判断，不要被重录版/精选集/Live 版的新发行年份误导；跨代流行或近年翻红的老歌可同时选多个年代。',
+    '5. **版本感知规则**：同曲不同版本（如氛围版 vs 戏腔版、钢琴现场版 vs 原版、DJ/Remix 版）按该具体版本的实际编曲、节奏与氛围判断。',
+    '6. **对齐用户品味**：高度参考 `similarHistory`（用户曲库里最相似的历史歌曲及其真实归属）和各歌单的代表曲目，保持与用户已有歌单高度一致的分类标准。',
+    '7. 若某首歌已有部分歌单（`existingPlaylists`），重点补齐其 `missingDimensions`。',
     '',
     '## 输出格式（严格 JSON，禁止输出多余解释文字）',
     '返回 JSON 对象：',
     '{"results":[{"id":"曲目id","playlists":["歌单名1","歌单名2"],"confidence":0.88,"reason":"简短中文理由(<=40字)","needsReview":false}]}',
-  ]
-    .filter((x) => x !== null && x !== undefined)
-    .join('\n');
+  ].join('\n');
 
   // 严格脱敏：仅包含公开曲目元数据与相似历史样例
   const payloadItems = items.map((entry, idx) => {
@@ -4315,7 +4357,7 @@ __exports.createMainPage = createMainPage;
 });
 
 __define("./ui/SettingsPanel.js", (__require, __exports) => {
-const { DEFAULT_LLM_PROFILE, DIMENSION_LABELS } = __require("./constants.js");
+const { DEFAULT_LLM_PROFILE } = __require("./constants.js");
 
 function createSettingsPanel(ctx, service) {
   const { defineComponent, ref, reactive, computed, onMounted, h } = ctx.vue;
@@ -4353,7 +4395,6 @@ function createSettingsPanel(ctx, service) {
 
       const llmProfiles = ref([]);
       const editingLlm = reactive({ ...DEFAULT_LLM_PROFILE });
-      const playlistProfiles = ref([]);
       const ignoredTracks = ref([]);
 
       const loadCachedModels = async (profileId) => {
@@ -4382,7 +4423,6 @@ function createSettingsPanel(ctx, service) {
             DEFAULT_LLM_PROFILE;
           Object.assign(editingLlm, active);
           await loadCachedModels(editingLlm.id);
-          playlistProfiles.value = await service.db.getPlaylistProfiles();
           ignoredTracks.value = await service.db.getIgnoredTracks();
         } finally {
           loading.value = false;
@@ -4460,12 +4500,9 @@ function createSettingsPanel(ctx, service) {
       const handleSaveAll = async () => {
         saving.value = true;
         try {
-          await service.db.saveLlmProfile({ ...editingLlm, temperature: DEFAULT_LLM_PROFILE.temperature });
+          await service.db.saveLlmProfile({ ...editingLlm, temperature: DEFAULT_LLM_PROFILE.temperature, extraSystemPrompt: '' });
           await service.db.saveSettings({ ...settings });
           service.kugou.updateSettings({ ...settings });
-          for (const pl of playlistProfiles.value) {
-            await service.db.upsertPlaylistProfile(pl);
-          }
           llmProfiles.value = await service.db.getLlmProfiles();
           ctx.toast.success('全部设置已保存');
         } catch (err) {
@@ -4741,19 +4778,7 @@ function createSettingsPanel(ctx, service) {
               }),
             ]),
 
-            // 2.5 补充提示词
-            h('div', { class: 'aips-field aips-mt-12' }, [
-              h('label', { class: 'aips-label' }, '补充分类提示词（可选，追加到 System Prompt）'),
-              h('textarea', {
-                class: 'aips-textarea',
-                rows: 2,
-                placeholder: '例如：粤语老歌优先进 80/90 后；周杰伦快歌同时进运动和游戏...',
-                value: editingLlm.extraSystemPrompt,
-                onInput: (e) => (editingLlm.extraSystemPrompt = e.target.value),
-              }),
-            ]),
-
-            // 2.6 底部测试栏
+            // 2.5 底部测试栏
             h('div', { class: 'aips-card-footer' }, [
               h('div', { class: 'aips-row-gap' }, [
                 h(
@@ -4781,81 +4806,7 @@ function createSettingsPanel(ctx, service) {
             ]),
           ]),
 
-          // 3. 歌单维度、独占、置顶与语义定义
-          h('section', { class: 'aips-card' }, [
-            h('div', { class: 'aips-section-head' }, [
-              h('h3', { class: 'aips-title' }, `【AI】歌单维度与语义配置（${playlistProfiles.value.length} 张）`),
-              h('span', { class: 'aips-text-xs aips-muted' }, '控制多维度覆盖、独占互斥及大模型理解标准'),
-            ]),
-            playlistProfiles.value.length === 0
-              ? h('p', { class: 'aips-muted aips-text-sm' }, '尚未扫描到歌单画像，请先在插件主页点击一次「扫描变更」。')
-              : h(
-                  'div',
-                  { class: 'aips-stack' },
-                  playlistProfiles.value.map((pl) =>
-                    h('div', { class: 'aips-subcard', key: pl.listId }, [
-                      h('div', { class: 'aips-subcard-top' }, [
-                        h('div', { class: 'aips-row-gap' }, [
-                          h('strong', { class: 'aips-text-sm' }, pl.name),
-                          h('span', { class: 'aips-badge aips-badge-muted' }, `${pl.lastCount} 首`),
-                        ]),
-                        h('div', { class: 'aips-row-gap' }, [
-                          h(
-                            'select',
-                            {
-                              class: 'aips-input aips-input-sm',
-                              value: pl.isExclusive ? 'exclusive' : pl.dimensionGroup,
-                              onChange: (e) => {
-                                const v = e.target.value;
-                                pl.isExclusive = v === 'exclusive';
-                                pl.dimensionGroup = v;
-                              },
-                            },
-                            Object.entries(DIMENSION_LABELS).map(([k, label]) => h('option', { value: k }, label))
-                          ),
-                          h('label', { class: 'aips-checkbox-inline' }, [
-                            h('input', {
-                              type: 'checkbox',
-                              checked: pl.enabled !== false,
-                              onChange: (e) => (pl.enabled = e.target.checked),
-                            }),
-                            '参与同步',
-                          ]),
-                        ]),
-                      ]),
-                      h('input', {
-                        class: 'aips-input aips-mt-8',
-                        placeholder: '自然语言语义定义（供大模型理解此歌单收录标准）',
-                        value: pl.description,
-                        onInput: (e) => (pl.description = e.target.value),
-                      }),
-                      h('div', { class: 'aips-form-grid aips-mt-8' }, [
-                        h('input', {
-                          class: 'aips-input aips-input-sm',
-                          style: 'width: 100%;',
-                          placeholder: '强关键词（逗号分隔，命中即优先归入该歌单）',
-                          value: (pl.keywords || []).join(', '),
-                          onInput: (e) => {
-                            pl.keywords = e.target.value
-                              .split(/[,，]/)
-                              .map((s) => s.trim())
-                              .filter(Boolean);
-                          },
-                        }),
-                        h(
-                          'div',
-                          { class: 'aips-text-xs aips-muted aips-flex-center' },
-                          pl.pinnedTracks?.length
-                            ? `已锁定开头置顶 ${pl.pinnedTracks.length} 首：${pl.pinnedTracks.map((t) => t.name).join(' / ')}`
-                            : '未锁定置顶曲目'
-                        ),
-                      ]),
-                    ])
-                  )
-                ),
-          ]),
-
-          // 4. 同步安全与基础参数
+          // 3. 同步安全与基础参数
           h('section', { class: 'aips-card' }, [
             h('div', { class: 'aips-section-head' }, [
               h('h3', { class: 'aips-title' }, '同步安全与高级参数'),
@@ -4980,7 +4931,7 @@ async function activate(ctx) {
   ctx.ui.settings.define({
     id: 'settings',
     title: 'AI 分类歌单同步设置',
-    description: '配置云端/本机大模型、歌单维度分组、独占与置顶保护、防误清空熔断与永久忽略清单',
+    description: '配置云端/本机大模型、同步安全阈值与永久忽略清单（歌单维度与语义由大模型自动识别）',
     component: SettingsPanel,
   });
 
