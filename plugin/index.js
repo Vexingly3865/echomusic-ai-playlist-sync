@@ -3972,100 +3972,7 @@ class AiPlaylistSyncService {
     });
   }
 
-  /**
-   * 新建私密【AI】歌单
-   */
-  async createNewAiPlaylist({ name, dimensionGroup = 'scene', isExclusive = false, description = '' }) {
-    const settings = await this.db.getSettings();
-    const prefix = settings.prefix || '【AI】';
-    const finalName = name.startsWith(prefix) ? name.trim() : `${prefix}${name.trim()}`;
-    await this.kugou.createPrivatePlaylist(finalName);
-    // 重新拉取目录找到新建歌单并写入画像
-    const userId = await this.kugou.getCurrentUserId();
-    const catalog = await this.kugou.getAllUserPlaylists();
-    const { aiPlaylists } = this.kugou.classifyOwnedPlaylists(catalog, userId, prefix);
-    const created = aiPlaylists.find((p) => p.name === finalName);
-    if (created) {
-      await this.db.upsertPlaylistProfile({
-        listId: created.listId,
-        globalId: created.globalId,
-        name: created.name,
-        dimensionGroup: isExclusive ? 'exclusive' : dimensionGroup,
-        isExclusive,
-        enabled: true,
-        description,
-        keywords: [],
-        excludeKeywords: [],
-        pinnedTracks: [],
-        lastCount: 0,
-      });
-    }
-    return created || { name: finalName };
-  }
-
-  /**
-   * 针对指定【AI】歌单，对全部历史红心做候选回填扫描
-   */
-  async scanBackfillForPlaylist(targetListId, useLlm = false, onStatus = null) {
-    if (!this.lastSnapshot) await this.scanAndPreview(onStatus);
-    const snap = this.lastSnapshot;
-    const settings = await this.db.getSettings();
-    const targetPl = snap.aiPlaylists.find((p) => String(p.listId) === String(targetListId));
-    const targetProf = snap.profiles.find((p) => String(p.listId) === String(targetListId));
-    if (!targetPl || !targetProf) throw new Error('未找到目标歌单，请重新扫描');
-
-    const existingKeys = new Set(targetPl.tracks.map((t) => t.trackKey));
-    const candidates = snap.liked.tracks.filter((t) => !existingKeys.has(t.trackKey));
-    const entries = candidates.map((t) => ({
-      track: t,
-      feature: snap.featureMap.get(t.trackKey),
-      existingPlaylists: [],
-      missingDimensions: [targetProf.isExclusive ? 'exclusive' : targetProf.dimensionGroup || 'scene'],
-      isCompletelyNew: false,
-    }));
-
-    const llmProfile = useLlm ? await this.getActiveLlmProfile(settings) : null;
-    const res = await this.orchestrator.classifyTracks({
-      entries,
-      profiles: snap.profiles,
-      mode: useLlm ? 'cloud' : 'local',
-      llmProfile,
-      settings,
-      onProgress: ({ batchNo, totalBatches }) => {
-        if (onStatus) onStatus(`回填扫描中：第 ${batchNo}/${totalBatches} 批...`);
-      },
-    });
-
-    const matched = res.predictions
-      .filter((p) => p.selectedListIds.includes(String(targetListId)))
-      .map((p) => ({
-        ...p,
-        selected: true,
-      }));
-    return { targetPl, targetProf, matched, totalScanned: candidates.length, warnings: res.warnings };
-  }
-
-  async executeBackfill(targetListId, targetListName, selectedItems) {
-    const settings = await this.db.getSettings();
-    const tracks = selectedItems.filter((i) => i.selected).map((i) => i.track);
-    if (!tracks.length) return { actualAdd: 0 };
-    return executeSyncPlan({
-      ctx: this.ctx,
-      db: this.db,
-      kugouClient: this.kugou,
-      plan: {
-        likedCountBefore: this.lastSnapshot?.liked?.tracks?.length || 0,
-        removals: [],
-        additions: [{ listId: String(targetListId), listName: targetListName, tracks }],
-        feedbackEntries: [],
-        ignoreEntries: [],
-      },
-      profiles: this.lastSnapshot?.profiles || [],
-      settings,
-    });
-  }
-
-  // ---------- Phase 3 实用工具箱 ----------
+  // ---------- 重复歌曲体检与批次撤销 ----------
 
   async scanDuplicates(deepFetchAudioMeta = true, onStatus = null) {
     if (!this.lastSnapshot) await this.scanAndPreview(onStatus);
@@ -4112,14 +4019,14 @@ function sourceBadgeLabel(source) {
 }
 
 function createMainPage(ctx, service, { openSettings }) {
-  const { defineComponent, ref, reactive, computed, onMounted, h } = ctx.vue;
+  const { defineComponent, ref, computed, onMounted, h } = ctx.vue;
 
   return defineComponent({
     name: 'AiPlaylistSyncMainPage',
     setup() {
       // 主视图默认极简「一键整理」，低频能力收进「更多工具」
       const viewMode = ref('home'); // 'home' | 'tools'
-      const activeTool = ref('history'); // 'history' | 'backfill' | 'dedup'
+      const activeTool = ref('history'); // 'history' | 'dedup'
 
       const busy = ref(false);
       const statusText = ref('');
@@ -4132,10 +4039,6 @@ function createMainPage(ctx, service, { openSettings }) {
       const reclassifyingKey = ref('');
 
       // 更多工具状态
-      const newPlForm = reactive({ name: '', dimensionGroup: 'scene', isExclusive: false, description: '' });
-      const backfillTargetId = ref('');
-      const backfillUseLlm = ref(false);
-      const backfillResult = ref(null);
       const dupReport = ref(null);
       const toolboxBusy = ref(false);
 
@@ -4146,9 +4049,6 @@ function createMainPage(ctx, service, { openSettings }) {
           historyRuns.value = await service.db.getSyncRuns(20);
           if (service.lastSnapshot) {
             snapshot.value = service.lastSnapshot;
-            if (!backfillTargetId.value && snapshot.value.aiPlaylists.length > 0) {
-              backfillTargetId.value = snapshot.value.aiPlaylists[0].listId;
-            }
           }
         } catch {
           // ignore
@@ -4171,9 +4071,6 @@ function createMainPage(ctx, service, { openSettings }) {
           });
           snapshot.value = res.snapshot;
           organizeReport.value = res;
-          if (!backfillTargetId.value && res.snapshot?.aiPlaylists?.length) {
-            backfillTargetId.value = res.snapshot.aiPlaylists[0].listId;
-          }
           historyRuns.value = await service.db.getSyncRuns(20);
 
           if (res.status === 'noop') {
@@ -4204,9 +4101,6 @@ function createMainPage(ctx, service, { openSettings }) {
             statusText.value = msg;
           });
           snapshot.value = res;
-          if (!backfillTargetId.value && res.aiPlaylists.length > 0) {
-            backfillTargetId.value = res.aiPlaylists[0].listId;
-          }
           if (res.diff.allRemovals.length === 0 && res.predictions.length === 0) {
             previewOpen.value = false;
             organizeReport.value = {
@@ -4355,69 +4249,6 @@ function createMainPage(ctx, service, { openSettings }) {
       };
 
       // ---------- 更多工具动作 ----------
-      const handleCreatePlaylist = async () => {
-        if (!newPlForm.name.trim()) {
-          ctx.toast.warning('请输入歌单名称');
-          return;
-        }
-        busy.value = true;
-        try {
-          const created = await service.createNewAiPlaylist({ ...newPlForm });
-          ctx.toast.success(`已创建私密歌单『${created.name}』`);
-          newPlForm.name = '';
-          newPlForm.description = '';
-          snapshot.value = await service.scanAndPreview();
-          if (snapshot.value.aiPlaylists.length > 0) {
-            backfillTargetId.value = created.listId || snapshot.value.aiPlaylists[0].listId;
-          }
-        } catch (err) {
-          ctx.toast.danger(`创建失败：${err?.message || String(err)}`);
-        } finally {
-          busy.value = false;
-        }
-      };
-
-      const handleBackfillScan = async () => {
-        if (!backfillTargetId.value) {
-          ctx.toast.warning('请先扫描一次歌单并选择目标歌单');
-          return;
-        }
-        busy.value = true;
-        statusText.value = '正在扫描历史红心候选曲目...';
-        try {
-          backfillResult.value = await service.scanBackfillForPlaylist(
-            backfillTargetId.value,
-            backfillUseLlm.value,
-            (msg) => (statusText.value = msg)
-          );
-          ctx.toast.success(`命中 ${backfillResult.value.matched.length} 首历史候选歌曲`);
-        } catch (err) {
-          ctx.toast.danger(`回填扫描失败：${err?.message || String(err)}`);
-        } finally {
-          busy.value = false;
-          statusText.value = '';
-        }
-      };
-
-      const handleBackfillExecute = async () => {
-        if (!backfillResult.value) return;
-        busy.value = true;
-        try {
-          const res = await service.executeBackfill(
-            backfillResult.value.targetPl.listId,
-            backfillResult.value.targetPl.name,
-            backfillResult.value.matched
-          );
-          ctx.toast.success(`已回填 ${res.actualAdd} 首歌曲`);
-          backfillResult.value = null;
-          historyRuns.value = await service.db.getSyncRuns(20);
-        } catch (err) {
-          ctx.toast.danger(`回填失败：${err?.message || String(err)}`);
-        } finally {
-          busy.value = false;
-        }
-      };
-
       const handleScanDup = async () => {
         toolboxBusy.value = true;
         statusText.value = '正在扫描『我喜欢』重复歌曲...';
@@ -4743,7 +4574,6 @@ function createMainPage(ctx, service, { openSettings }) {
             ...[
               { id: 'history', label: '整理记录与撤销' },
               { id: 'dedup', label: '重复歌曲体检' },
-              { id: 'backfill', label: '新建歌单与回填' },
             ].map((t) =>
               h(
                 'button',
@@ -4836,67 +4666,6 @@ function createMainPage(ctx, service, { openSettings }) {
                             ])
                       ),
                     ]),
-              ])
-            : null,
-
-          activeTool.value === 'backfill'
-            ? h('div', { class: 'aips-stack' }, [
-                h('section', { class: 'aips-card' }, [
-                  h('h3', { class: 'aips-title aips-mb-8' }, '新建私密【AI】歌单'),
-                  h('div', { class: 'aips-form-grid' }, [
-                    h('input', { class: 'aips-input', placeholder: '歌单名（自动加【AI】前缀）', value: newPlForm.name, onInput: (e) => (newPlForm.name = e.target.value) }),
-                    h(
-                      'select',
-                      {
-                        class: 'aips-input',
-                        value: newPlForm.isExclusive ? 'exclusive' : newPlForm.dimensionGroup,
-                        onChange: (e) => {
-                          newPlForm.dimensionGroup = e.target.value;
-                          newPlForm.isExclusive = e.target.value === 'exclusive';
-                        },
-                      },
-                      Object.entries(DIMENSION_LABELS).map(([k, label]) => h('option', { value: k }, label))
-                    ),
-                  ]),
-                  h('input', { class: 'aips-input aips-mt-8', placeholder: '语义说明（告诉大模型这歌单收什么歌）', value: newPlForm.description, onInput: (e) => (newPlForm.description = e.target.value) }),
-                  h('button', { class: 'aips-btn aips-btn-sm aips-btn-primary aips-mt-8', disabled: busy.value, onClick: handleCreatePlaylist }, '创建私密歌单'),
-                ]),
-                h('section', { class: 'aips-card' }, [
-                  h('h3', { class: 'aips-title aips-mb-8' }, '给新歌单回填历史老歌'),
-                  h('div', { class: 'aips-row-gap' }, [
-                    h(
-                      'select',
-                      { class: 'aips-input', style: 'max-width: 260px;', value: backfillTargetId.value, onChange: (e) => (backfillTargetId.value = e.target.value) },
-                      (snapshot.value?.aiPlaylists || []).map((p) => h('option', { value: p.listId }, `${p.name} (${p.tracks.length} 首)`))
-                    ),
-                    h('label', { class: 'aips-checkbox-inline' }, [
-                      h('input', { type: 'checkbox', checked: backfillUseLlm.value, onChange: (e) => (backfillUseLlm.value = e.target.checked) }),
-                      '用大模型扫描',
-                    ]),
-                    h('button', { class: 'aips-btn aips-btn-sm', disabled: busy.value, onClick: handleBackfillScan }, '扫描历史红心'),
-                  ]),
-                  backfillResult.value
-                    ? h('div', { class: 'aips-mt-12' }, [
-                        h('div', { class: 'aips-inline-row aips-mb-8' }, [
-                          h('span', { class: 'aips-text-sm' }, `推荐加入 ${backfillResult.value.matched.filter((m) => m.selected).length}/${backfillResult.value.matched.length} 首`),
-                          h('button', { class: 'aips-btn aips-btn-sm aips-btn-primary', disabled: busy.value, onClick: handleBackfillExecute }, '确认回填'),
-                        ]),
-                        h(
-                          'div',
-                          { class: 'aips-scroll-list' },
-                          backfillResult.value.matched.map((m) =>
-                            h('label', { class: 'aips-inline-row aips-check-row', key: m.trackKey }, [
-                              h('div', { class: 'aips-row-gap' }, [
-                                h('input', { type: 'checkbox', checked: m.selected, onChange: (e) => (m.selected = e.target.checked) }),
-                                h('span', { class: 'aips-text-sm' }, m.track.name),
-                              ]),
-                              h('span', { class: 'aips-text-xs aips-muted' }, (m.reasons || []).join('；')),
-                            ])
-                          )
-                        ),
-                      ])
-                    : null,
-                ]),
               ])
             : null,
         ]);

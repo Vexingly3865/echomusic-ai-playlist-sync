@@ -1,6 +1,6 @@
 {
   "name": "echomusic-ai-playlist-sync",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "EchoMusic 原生插件：AI 分类歌单同步助手",
