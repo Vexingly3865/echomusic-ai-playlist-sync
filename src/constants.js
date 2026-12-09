@@ -3,14 +3,13 @@ export const DB_NAME = 'sync-db';
 
 export const DEFAULT_SETTINGS = {
   prefix: '【AI】',
-  classifierMode: 'cloud', // 'cloud' | 'hybrid' | 'local'
+  classifierMode: 'cloud', // 'cloud' | 'local'
   circuitBreakerDropRatio: 0.2,
   batchSizeAdd: 35,
   batchSizeDel: 40,
   throttleMinMs: 300,
   throttleMaxMs: 600,
   localThreshold: 0.42,
-  hybridConfidenceThreshold: 0.65,
   llmBatchSize: 18,
   fewShotPerTrack: 4,
   fetchAlbumIntro: true,

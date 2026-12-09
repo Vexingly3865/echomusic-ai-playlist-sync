@@ -19,14 +19,13 @@ const DB_NAME = 'sync-db';
 
 const DEFAULT_SETTINGS = {
   prefix: '【AI】',
-  classifierMode: 'cloud', // 'cloud' | 'hybrid' | 'local'
+  classifierMode: 'cloud', // 'cloud' | 'local'
   circuitBreakerDropRatio: 0.2,
   batchSizeAdd: 35,
   batchSizeDel: 40,
   throttleMinMs: 300,
   throttleMaxMs: 600,
   localThreshold: 0.42,
-  hybridConfidenceThreshold: 0.65,
   llmBatchSize: 18,
   fewShotPerTrack: 4,
   fetchAlbumIntro: true,
@@ -2721,10 +2720,9 @@ const { enforcePlaylistConstraints } = __require("./classifier/rules.js");
 const { LlmClient } = __require("./classifier/llmClient.js");
 
 /**
- * 三模式分类调度器：
- * - 'cloud'  : 云端/本机大模型主力模式（本地提供特征与 Few-shot，大模型统一判定）
- * - 'hybrid' : 混合协同模式（本地先跑，低置信度/版本敏感/重录存疑/新歌手路由大模型）
- * - 'local'  : 纯本地模式（不发起任何外部请求）
+ * 双模式分类调度器：
+ * - 'cloud' : 大模型 AI 模式（本地提取特征与 Few-shot 样例，大模型统一判定）
+ * - 'local' : 纯本地离线模式（不发起任何外部请求）
  */
 class ClassificationOrchestrator {
   constructor(ctx, localModel, llmClient = null) {
@@ -2745,7 +2743,6 @@ class ClassificationOrchestrator {
     const enabledProfiles = (profiles || []).filter((p) => p.enabled !== false);
     const profileById = new Map(enabledProfiles.map((p) => [String(p.listId), p]));
     const batchSize = Math.max(1, Number(settings.llmBatchSize || 18));
-    const hybridThreshold = Number(settings.hybridConfidenceThreshold ?? 0.65);
 
     // 第一步：全量跑 Tier 1 本地预测 + 检索 Few-shot 相似历史样例（毫秒级）
     const predictions = entries.map((entry) => {
@@ -2770,10 +2767,11 @@ class ClassificationOrchestrator {
     });
 
     const canUseLlm = Boolean(llmProfile && llmProfile.baseUrl && llmProfile.model);
-    const effectiveMode = mode === 'local' || !canUseLlm ? 'local' : mode;
+    const normalizedMode = mode === 'local' ? 'local' : 'cloud';
+    const effectiveMode = normalizedMode === 'local' || !canUseLlm ? 'local' : 'cloud';
     const warnings = [];
 
-    if (mode !== 'local' && !canUseLlm) {
+    if (normalizedMode !== 'local' && !canUseLlm) {
       warnings.push('当前未完成大模型 Base URL / Model 配置，本次已自动降级为纯本地分类引擎。');
     }
 
@@ -2781,15 +2779,8 @@ class ClassificationOrchestrator {
       return { predictions, warnings, llmUsedCount: 0, effectiveMode };
     }
 
-    // 决定哪些条目发给大模型
-    const toLlm = predictions.filter((p) => {
-      if (effectiveMode === 'cloud') {
-        // 强规则命中的独占曲目（如显式 FF14 关键词）可直接确定，其余全部交由云端大模型
-        return p.localPrediction.source !== 'local-rule';
-      }
-      // hybrid 模式：低置信度或疑难曲目交由大模型兜底
-      return p.localPrediction.needsReview || p.localPrediction.confidence < hybridThreshold;
-    });
+    // 决定哪些条目发给大模型（强规则命中的独占曲目可直接确定，其余全部交由大模型）
+    const toLlm = predictions.filter((p) => p.localPrediction.source !== 'local-rule');
 
     let llmUsedCount = 0;
     const totalBatches = Math.ceil(toLlm.length / batchSize);
@@ -3613,12 +3604,7 @@ class AiPlaylistSyncService {
     let classifyResult = { predictions: [], warnings: [], llmUsedCount: 0, effectiveMode: settings.classifierMode };
 
     if (classifyEntries.length > 0) {
-      const modeLabel =
-        settings.classifierMode === 'cloud'
-          ? '云端大模型主力模式'
-          : settings.classifierMode === 'hybrid'
-            ? '混合协同模式'
-            : '纯本地模式';
+      const modeLabel = settings.classifierMode === 'local' ? '纯本地离线模式' : '大模型 AI 模式';
       report(`正在为 ${classifyEntries.length} 首曲目生成分类推荐（${modeLabel}）...`);
       classifyResult = await this.orchestrator.classifyTracks({
         entries: classifyEntries,
@@ -4320,13 +4306,13 @@ function createMainPage(ctx, service, { openSettings }) {
         ]);
 
       return () => {
-        const modeMap = { cloud: '云端 AI', hybrid: '混合模式', local: '纯本地' };
+        const modeLabel = currentMode.value === 'local' ? '纯本地' : '大模型 AI';
         return h('div', { class: 'aips-page' }, [
           // 极简顶栏
           h('header', { class: 'aips-header' }, [
             h('div', { class: 'aips-row-gap' }, [
               h('h2', { class: 'aips-page-title' }, 'AI 歌单同步'),
-              h('span', { class: 'aips-badge aips-badge-primary' }, modeMap[currentMode.value] || currentMode.value),
+              h('span', { class: 'aips-badge aips-badge-primary' }, modeLabel),
             ]),
             h('div', { class: 'aips-row-gap' }, [
               h(
@@ -4384,7 +4370,6 @@ function createSettingsPanel(ctx, service) {
         throttleMinMs: 300,
         throttleMaxMs: 600,
         localThreshold: 0.42,
-        hybridConfidenceThreshold: 0.65,
         llmBatchSize: 18,
         fewShotPerTrack: 4,
         fetchAlbumIntro: true,
@@ -4416,6 +4401,7 @@ function createSettingsPanel(ctx, service) {
         try {
           const s = await service.db.getSettings();
           Object.assign(settings, s);
+          if (settings.classifierMode !== 'local') settings.classifierMode = 'cloud';
           llmProfiles.value = await service.db.getLlmProfiles();
           const active =
             llmProfiles.value.find((p) => p.id === settings.activeLlmProfileId) ||
@@ -4593,9 +4579,8 @@ function createSettingsPanel(ctx, service) {
             ]),
             h('div', { class: 'aips-mode-grid' }, [
               ...[
-                { id: 'cloud', badge: '推荐', title: '云端大模型主力', desc: '本地提取元数据 + 历史偏好样例，由大模型精准判定跨代翻红与版本氛围' },
-                { id: 'hybrid', badge: '省流', title: '混合协同模式', desc: '本地先分类，仅将低置信度、版本敏感、重录版或新歌手交给大模型兜底' },
-                { id: 'local', badge: '离线', title: '纯本地模式', desc: '零外部网络请求，仅使用本地 BPM / 曲风 / 歌手先验 / TF-IDF 引擎' },
+                { id: 'cloud', badge: '推荐', title: '大模型 AI', desc: '结合你的历史听歌偏好与歌单代表曲目，由云端或本机大模型精准判定分类' },
+                { id: 'local', badge: '离线', title: '纯本地模式', desc: '零外部网络请求，仅使用本地 BPM / 曲风 / 歌手先验 / TF-IDF 引擎分类' },
               ].map((m) =>
                 h(
                   'button',

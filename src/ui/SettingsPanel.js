@@ -25,7 +25,6 @@ export function createSettingsPanel(ctx, service) {
         throttleMinMs: 300,
         throttleMaxMs: 600,
         localThreshold: 0.42,
-        hybridConfidenceThreshold: 0.65,
         llmBatchSize: 18,
         fewShotPerTrack: 4,
         fetchAlbumIntro: true,
@@ -57,6 +56,7 @@ export function createSettingsPanel(ctx, service) {
         try {
           const s = await service.db.getSettings();
           Object.assign(settings, s);
+          if (settings.classifierMode !== 'local') settings.classifierMode = 'cloud';
           llmProfiles.value = await service.db.getLlmProfiles();
           const active =
             llmProfiles.value.find((p) => p.id === settings.activeLlmProfileId) ||
@@ -234,9 +234,8 @@ export function createSettingsPanel(ctx, service) {
             ]),
             h('div', { class: 'aips-mode-grid' }, [
               ...[
-                { id: 'cloud', badge: '推荐', title: '云端大模型主力', desc: '本地提取元数据 + 历史偏好样例，由大模型精准判定跨代翻红与版本氛围' },
-                { id: 'hybrid', badge: '省流', title: '混合协同模式', desc: '本地先分类，仅将低置信度、版本敏感、重录版或新歌手交给大模型兜底' },
-                { id: 'local', badge: '离线', title: '纯本地模式', desc: '零外部网络请求，仅使用本地 BPM / 曲风 / 歌手先验 / TF-IDF 引擎' },
+                { id: 'cloud', badge: '推荐', title: '大模型 AI', desc: '结合你的历史听歌偏好与歌单代表曲目，由云端或本机大模型精准判定分类' },
+                { id: 'local', badge: '离线', title: '纯本地模式', desc: '零外部网络请求，仅使用本地 BPM / 曲风 / 歌手先验 / TF-IDF 引擎分类' },
               ].map((m) =>
                 h(
                   'button',

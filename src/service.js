@@ -147,12 +147,7 @@ export class AiPlaylistSyncService {
     let classifyResult = { predictions: [], warnings: [], llmUsedCount: 0, effectiveMode: settings.classifierMode };
 
     if (classifyEntries.length > 0) {
-      const modeLabel =
-        settings.classifierMode === 'cloud'
-          ? '云端大模型主力模式'
-          : settings.classifierMode === 'hybrid'
-            ? '混合协同模式'
-            : '纯本地模式';
+      const modeLabel = settings.classifierMode === 'local' ? '纯本地离线模式' : '大模型 AI 模式';
       report(`正在为 ${classifyEntries.length} 首曲目生成分类推荐（${modeLabel}）...`);
       classifyResult = await this.orchestrator.classifyTracks({
         entries: classifyEntries,

@@ -2,10 +2,9 @@ import { enforcePlaylistConstraints } from './rules.js';
 import { LlmClient } from './llmClient.js';
 
 /**
- * 三模式分类调度器：
- * - 'cloud'  : 云端/本机大模型主力模式（本地提供特征与 Few-shot，大模型统一判定）
- * - 'hybrid' : 混合协同模式（本地先跑，低置信度/版本敏感/重录存疑/新歌手路由大模型）
- * - 'local'  : 纯本地模式（不发起任何外部请求）
+ * 双模式分类调度器：
+ * - 'cloud' : 大模型 AI 模式（本地提取特征与 Few-shot 样例，大模型统一判定）
+ * - 'local' : 纯本地离线模式（不发起任何外部请求）
  */
 export class ClassificationOrchestrator {
   constructor(ctx, localModel, llmClient = null) {
@@ -26,7 +25,6 @@ export class ClassificationOrchestrator {
     const enabledProfiles = (profiles || []).filter((p) => p.enabled !== false);
     const profileById = new Map(enabledProfiles.map((p) => [String(p.listId), p]));
     const batchSize = Math.max(1, Number(settings.llmBatchSize || 18));
-    const hybridThreshold = Number(settings.hybridConfidenceThreshold ?? 0.65);
 
     // 第一步：全量跑 Tier 1 本地预测 + 检索 Few-shot 相似历史样例（毫秒级）
     const predictions = entries.map((entry) => {
@@ -51,10 +49,11 @@ export class ClassificationOrchestrator {
     });
 
     const canUseLlm = Boolean(llmProfile && llmProfile.baseUrl && llmProfile.model);
-    const effectiveMode = mode === 'local' || !canUseLlm ? 'local' : mode;
+    const normalizedMode = mode === 'local' ? 'local' : 'cloud';
+    const effectiveMode = normalizedMode === 'local' || !canUseLlm ? 'local' : 'cloud';
     const warnings = [];
 
-    if (mode !== 'local' && !canUseLlm) {
+    if (normalizedMode !== 'local' && !canUseLlm) {
       warnings.push('当前未完成大模型 Base URL / Model 配置，本次已自动降级为纯本地分类引擎。');
     }
 
@@ -62,15 +61,8 @@ export class ClassificationOrchestrator {
       return { predictions, warnings, llmUsedCount: 0, effectiveMode };
     }
 
-    // 决定哪些条目发给大模型
-    const toLlm = predictions.filter((p) => {
-      if (effectiveMode === 'cloud') {
-        // 强规则命中的独占曲目（如显式 FF14 关键词）可直接确定，其余全部交由云端大模型
-        return p.localPrediction.source !== 'local-rule';
-      }
-      // hybrid 模式：低置信度或疑难曲目交由大模型兜底
-      return p.localPrediction.needsReview || p.localPrediction.confidence < hybridThreshold;
-    });
+    // 决定哪些条目发给大模型（强规则命中的独占曲目可直接确定，其余全部交由大模型）
+    const toLlm = predictions.filter((p) => p.localPrediction.source !== 'local-rule');
 
     let llmUsedCount = 0;
     const totalBatches = Math.ceil(toLlm.length / batchSize);

@@ -560,13 +560,13 @@ export function createMainPage(ctx, service, { openSettings }) {
         ]);
 
       return () => {
-        const modeMap = { cloud: '云端 AI', hybrid: '混合模式', local: '纯本地' };
+        const modeLabel = currentMode.value === 'local' ? '纯本地' : '大模型 AI';
         return h('div', { class: 'aips-page' }, [
           // 极简顶栏
           h('header', { class: 'aips-header' }, [
             h('div', { class: 'aips-row-gap' }, [
               h('h2', { class: 'aips-page-title' }, 'AI 歌单同步'),
-              h('span', { class: 'aips-badge aips-badge-primary' }, modeMap[currentMode.value] || currentMode.value),
+              h('span', { class: 'aips-badge aips-badge-primary' }, modeLabel),
             ]),
             h('div', { class: 'aips-row-gap' }, [
               h(
