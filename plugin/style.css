@@ -1065,6 +1065,37 @@
   border-radius: 10px;
 }
 
+/* 预览出现后把扫描操作收成一行，长列表保留可操作的工具栏。 */
+.aips-hero-card.is-compact {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 10px 14px;
+  border-radius: 12px;
+}
+.aips-hero-card.is-compact :is(.aips-hero-desc, .aips-hero-title) { display: none; }
+.aips-hero-card.is-compact .aips-hero-actions { gap: 6px; }
+.aips-hero-card.is-compact .aips-btn { font-size: 12px; padding: 5px 10px; }
+.aips-hero-card.is-compact .aips-mt-12 { margin-top: 0; }
+.aips-preview-tools {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--aips-card-bg);
+  padding-top: 8px;
+  margin-top: -8px;
+  box-shadow: 0 1px 0 var(--aips-border);
+  margin-bottom: 10px;
+}
+.aips-preview-tools > .aips-card-header { padding-bottom: 8px; margin-bottom: 0; }
+.aips-preview-tools .aips-review-bar { gap: 6px; padding-bottom: 8px; }
+.aips-batch-edit .aips-input { max-width: 200px; flex: 1 1 132px; min-width: 0; }
+.aips-tag-btn:disabled { cursor: default; }
+@media (max-height: 530px) { .aips-preview-tools { position: static; } }
+@container (max-width: 540px) { .aips-preview-tools { position: static; } }
+
 /* 本次整理结果 */
 .aips-report {
   min-width: 0;

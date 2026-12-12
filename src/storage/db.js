@@ -218,6 +218,7 @@ export class PluginDatabase {
   async pruneExpiredCaches(now = Date.now()) {
     const day = 86400000;
     await this._execTxChunked([
+      { sql: "DELETE FROM kv_store WHERE key GLOB 'preview:v1:*' AND updated_at < ?", params: [now - day] },
       { sql: "DELETE FROM kv_store WHERE key GLOB 'scan:v1:*' AND updated_at < ?", params: [now - day] },
       { sql: "DELETE FROM kv_store WHERE key GLOB 'remote_models:*' AND updated_at < ?", params: [now - 7 * day] },
       { sql: 'DELETE FROM album_cache WHERE updated_at < ?', params: [now - 30 * day] },

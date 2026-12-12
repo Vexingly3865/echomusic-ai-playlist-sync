@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { AiPlaylistSyncService } from '../src/service.js';
 import { buildClassificationMessages } from '../src/classifier/promptBuilder.js';
 import { normalizeRemoteTrack } from '../src/kugou/client.js';
-import { applyManualSelection, previewRemovals } from '../src/sync/preview.js';
+import { applyManualSelection, editTargets, previewRemovals } from '../src/sync/preview.js';
 import { executeSyncPlan } from '../src/sync/runner.js';
 
 // 使用真实内存 SQLite，所有歌单、模型和宿主操作都在测试进程中模拟。
@@ -1194,4 +1194,56 @@ test('仅有独占歌单时仍预览未归类歌曲，不强制分配，空目�
   assert.ok(snap.predictions.every((p) => p.needsReview && !p.selectedListIds.length));
   delete lists[4];
   assert.equal((await service.scanAndPreview()).predictions.length, 0);
+});
+
+test('批量调整仅编辑可处理的推荐，独占与普通互斥，已有、忽略和跳过的歌曲保持原状', async (t) => {
+  const { service } = await fixture(t);
+  await service.db.saveSettings({ classifierMode: 'local', playlistGroups: { 2: 'scene', 3: 'era', 4: 'exclusive' } });
+  const { profiles, predictions } = await service.scanAndPreview();
+  const target = (id) => profiles.find((p) => p.listId === id);
+  const song = predictions.find((p) => p.track.fileId === 3);
+  const excluded = [{ skipped: true }, { ignorePermanent: true }, { localUnhearted: true }].map((v) => ({ ...song, ...v }));
+  const before = structuredClone(excluded);
+  assert.equal(editTargets([song, ...excluded], target('4'), profiles, 'add'), 1);
+  assert.deepEqual(song.selectedListIds, ['4']);
+  assert.equal(editTargets([song], target('2'), profiles, 'remove'), 0);
+  assert.equal(editTargets([song], target('3'), profiles, 'add'), 1);
+  assert.deepEqual(song.selectedListIds, ['3']);
+  assert.equal(editTargets([song], target('3'), profiles, 'remove'), 1);
+  assert.deepEqual(song.selectedListIds, []);
+  assert.deepEqual(excluded, before);
+});
+
+test('预览草稿跨重启恢复手动目标、跳过与清理选择，仅存本机，确认执行后清空', async (t) => {
+  const { service, snap, song, ctx } = await exclusiveFixture(t);
+  const move = previewRemovals(snap).find((r) => r.reasonType === 'exclusive_move');
+  move.selected = false;
+  assert.ok(await service.drafts.save(snap));
+  const other = new AiPlaylistSyncService(ctx);
+  await other.init();
+  assert.equal(await other.drafts.available(), true);
+  assert.equal(await other.drafts.read(55), null);
+  const draft = await other.drafts.read(snap.userId);
+  assert.ok(!JSON.stringify(draft).includes(song.track.name));
+  const restored = await other.scanAndPreview(null, null, { restore: true });
+  assert.equal(restored.restored.skipped, 0);
+  assert.deepEqual(restored.predictions.find((p) => p.trackKey === song.trackKey).selectedListIds, ['4']);
+  assert.ok(restored.predictions.find((p) => p.track.fileId === 4).skipped);
+  assert.ok(previewRemovals(restored).every((r) => !r.selected));
+  other.kugou.addTracksRaw = service.kugou.addTracksRaw;
+  await other.runConfirmedSync();
+  assert.equal(await other.drafts.available(), false);
+});
+
+test('草稿不会覆盖变化后的归属、红心状态或分组，过期自动失效', async (t) => {
+  const { service, snap, ctx } = await exclusiveFixture(t);
+  await service.drafts.save(snap);
+  ctx.stores = { playlist: { favoritesLoaded: true, isFavoriteSong: () => false } };
+  const next = await service.scanAndPreview(null, null, { restore: true });
+  assert.ok(next.restored.skipped > 0);
+  assert.ok(next.predictions.every((p) => p.skipped && !p.manuallyEdited));
+  await service.db.saveSettings({ playlistGroups: { 2: 'era', 3: 'era', 4: 'exclusive', 5: 'scene' } });
+  await assert.rejects(service.scanAndPreview(null, null, { restore: true }), /歌单或分组/);
+  await service.db.pruneExpiredCaches(Date.now() + 2 * 86400000);
+  assert.equal(await service.drafts.read(snap.userId), null);
 });

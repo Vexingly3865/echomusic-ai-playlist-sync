@@ -1,4 +1,4 @@
-import { applyManualSelection, previewRemovals } from '../sync/preview.js';
+import { editTargets, previewRemovals } from '../sync/preview.js';
 import { DIMENSION_LABELS, VERSION_LABELS } from '../constants.js';
 import { usageLabel } from '../classifier/batches.js';
 import { createVirtualList } from './VirtualList.js';
@@ -66,6 +66,36 @@ export function createMainPage(ctx, service, { openSettings }) {
       const deletingKey = ref('');
       const reviewOnly = ref(false);
       const picked = ref(new Set());
+      const batchTarget = ref('');
+      const draftAvailable = ref(false);
+      const discardPending = ref(false);
+      const discardDraft = async () => {
+        if (!discardPending.value) { discardPending.value = true; return; }
+        busy.value = true;
+        try {
+          await service.discardCurrentDraft();
+          draftAvailable.value = false;
+          ctx.toast.info('已清除本机草稿');
+        } catch {
+          ctx.toast.danger('草稿未清除，请确认登录状态');
+        } finally {
+          busy.value = false;
+          discardPending.value = false;
+        }
+      };
+      const draftStatus = ref('');
+      let draftChange = 0;
+      const saveDraft = () => {
+        const snap = snapshot.value;
+        if (!snap || !service.drafts) return;
+        const change = ++draftChange;
+        draftStatus.value = '正在保存…';
+        service.drafts.save(snap).then((saved) => {
+          if (change !== draftChange) return;
+          draftAvailable.value = saved;
+          draftStatus.value = saved ? '草稿已保存在本机' : '';
+        }).catch(() => { draftStatus.value = '草稿保存失败，请勿关闭预览'; });
+      };
       const rejudging = ref(false);
       let rejudgeController;
       const canRejudge = (item) => !item.localUnhearted && !item.skipped && !item.ignorePermanent;
@@ -149,6 +179,7 @@ export function createMainPage(ctx, service, { openSettings }) {
           const s = await service.db.getSettings();
           currentMode.value = s.classifierMode || 'cloud';
           await refreshHistory();
+          if (service.hasCurrentDraft) draftAvailable.value = await service.hasCurrentDraft().catch(() => false);
           if (service.lastSnapshot) {
             snapshot.value = service.lastSnapshot;
           }
@@ -160,10 +191,13 @@ export function createMainPage(ctx, service, { openSettings }) {
       onMounted(loadInitial);
 
       // ---------- 核心：一键整理（扫描差异 → 展示预览 → 确认后后台执行） ----------
-      const handleScanPreview = async (full = false) => {
+      const handleScanPreview = async (full = false, restore = false) => {
         if (busy.value) return;
         busy.value = true;
         health.reset();
+        batchTarget.value = '';
+        discardPending.value = false;
+        draftStatus.value = '';
         scanning.value = true;
         stopping.value = false;
         canResume.value = false;
@@ -180,8 +214,13 @@ export function createMainPage(ctx, service, { openSettings }) {
           currentMode.value = s.classifierMode || 'cloud';
           const res = await service.scanAndPreview((msg) => {
             if (!stopping.value) statusText.value = msg;
-          }, scanController.signal, { full });
+          }, scanController.signal, { full, restore });
           snapshot.value = res;
+          if (res.restored) {
+            const { count, skipped } = res.restored;
+            draftStatus.value = `已恢复 ${count} 项` + (skipped ? `，${skipped} 项已变化，未恢复` : '');
+            ctx.toast.info(draftStatus.value);
+          }
           if (res.diff.allRemovals.length === 0 && res.predictions.length === 0) {
             previewOpen.value = false;
             organizeReport.value = {
@@ -209,23 +248,22 @@ export function createMainPage(ctx, service, { openSettings }) {
       };
 
       const togglePlaylistForPrediction = (item, prof) => {
-        const id = String(prof.listId);
-        const cur = new Set(item.selectedListIds.map(String));
-        const profileById = new Map((snapshot.value?.profiles || []).map((p) => [String(p.listId), p]));
-
-        if (cur.has(id)) {
-          cur.delete(id);
-        } else if (prof.isExclusive) {
-          cur.clear();
-          cur.add(id);
-        } else {
-          for (const existingId of [...cur]) {
-            if (profileById.get(existingId)?.isExclusive) cur.delete(existingId);
-          }
-          cur.add(id);
+        if (editTargets([item], prof, snapshot.value.profiles, 'toggle')) {
+          picked.value.delete(item.trackKey);
+          saveDraft();
         }
-        applyManualSelection(item, [...cur], snapshot.value.profiles);
-        picked.value.delete(item.trackKey);
+      };
+
+      const batchEdit = (operation) => {
+        const profiles = snapshot.value.profiles;
+        const target = profiles.find((p) => p.listId === batchTarget.value);
+        if (!target || busy.value) return;
+        const count = editTargets([...selectedTracks.value], target, profiles, operation);
+        if (count) {
+          picked.value.clear();
+          saveDraft();
+          ctx.toast.info(`已调整 ${count} 首的推荐，请核对后确认执行`);
+        } else ctx.toast.info('没有可调整的推荐，已有歌单归属保持不变');
       };
 
       const handleRejudge = async (items) => {
@@ -240,6 +278,7 @@ export function createMainPage(ctx, service, { openSettings }) {
             onProgress: (done, total) => { statusText.value = `正在重判，已处理 ${done} / ${total} 首`; },
           });
           for (const key of result.updatedKeys) picked.value.delete(key);
+          if (result.updated) saveDraft();
           const prefix = result.stopped ? '已停止，' : result.failure ? result.failure + '，' : '';
           const message = prefix + `已重判 ${result.updated} / ${items.length} 首`;
           if (result.updated === items.length) ctx.toast.success(message);
@@ -341,6 +380,8 @@ export function createMainPage(ctx, service, { openSettings }) {
         try {
           const snap = snapshot.value;
           const res = await service.runConfirmedSync();
+          draftAvailable.value = false;
+          draftStatus.value = '';
           finish(res, snap.liked.tracks.length, snap.warnings || []);
         } catch (err) {
           ctx.toast.danger(`同步失败：${err?.message || String(err)}`);
@@ -400,7 +441,7 @@ export function createMainPage(ctx, service, { openSettings }) {
 
         return h('div', { class: 'aips-home-wrap' }, [
           // 核心一键操作卡片
-          h('section', { class: 'aips-hero-card' }, [
+          h('section', { class: ['aips-hero-card', hasPreview || rep ? 'is-compact' : ''] }, [
             h('div', { class: 'aips-hero-title' }, '一键整理『我喜欢』分类歌单'),
             h(
               'p',
@@ -427,6 +468,15 @@ export function createMainPage(ctx, service, { openSettings }) {
                 title: '重新读取全部歌单，为待分类曲目重新生成推荐',
                 onClick: () => handleScanPreview(true),
               }, '完整扫描'),
+              draftAvailable.value && !previewOpen.value ? h('button', {
+                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value,
+                title: '重新核对歌单后恢复最近 24 小时内的手动调整，可能重新请求模型',
+                onClick: () => handleScanPreview(false, true),
+              }, '恢复草稿') : null,
+              draftAvailable.value && !previewOpen.value ? h('button', {
+                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value, onClick: discardDraft,
+                onBlur: () => { discardPending.value = false; },
+              }, discardPending.value ? '确认丢弃' : '丢弃草稿') : null,
               h('button', {
                 class: 'aips-btn aips-btn-hero-sub', disabled: busy.value && !health.checking.value,
                 onClick: health.checking.value ? health.stop : health.start,
@@ -435,7 +485,7 @@ export function createMainPage(ctx, service, { openSettings }) {
             !busy.value && activity ? h('div', { class: 'aips-text-xs aips-muted aips-mt-12' }, activity) : null,
             statusText.value
               ? h('div', { class: 'aips-status-line aips-mt-12' }, statusText.value)
-              : lastRun && !rep
+              : lastRun && !rep && !previewOpen.value
                 ? h(
                     'div',
                     { class: 'aips-text-xs aips-muted aips-mt-12' },
@@ -560,7 +610,7 @@ export function createMainPage(ctx, service, { openSettings }) {
                   picked.value = new Set(e.target.checked ? selectable.value.map((p) => p.trackKey) : []);
                 },
               }),
-              '全选可重判歌曲',
+              '全选可调整歌曲',
             ]),
             rejudging.value
               ? h('button', { class: 'aips-btn aips-btn-sm', onClick: () => rejudgeController?.abort() }, '停止重判')
@@ -569,8 +619,23 @@ export function createMainPage(ctx, service, { openSettings }) {
                   onClick: () => handleRejudge(selectedTracks.value),
                 }, `批量重判（${count}）`),
           ]),
+          count && !rejudging.value ? h('div', { class: 'aips-row-gap aips-batch-edit' }, [
+            h('select', {
+              'aria-label': '批量调整目标歌单', class: 'aips-input aips-input-sm', value: batchTarget.value,
+              disabled: busy.value, onChange: (e) => { batchTarget.value = e.target.value; },
+            }, [
+              h('option', { value: '', disabled: true }, '选择目标歌单'),
+              ...snapshot.value.profiles.filter((p) => p.enabled !== false).map((p) =>
+                h('option', { value: p.listId }, p.name + (p.isExclusive ? '（独占）' : ''))),
+            ]),
+            ...[['add', '添加推荐'], ['remove', '取消推荐']].map(([op, title]) => h('button', {
+              type: 'button', class: 'aips-btn aips-btn-sm', disabled: busy.value || !batchTarget.value,
+              onClick: () => batchEdit(op),
+            }, title)),
+            h('span', { class: 'aips-text-xs aips-muted' }, '独占与普通推荐互斥'),
+          ]) : null,
           h('div', { class: 'aips-muted aips-text-xs', role: 'status' },
-            rejudging.value ? statusText.value : '勾选仅用于 AI 重判。确认执行包含所有选项卡中未跳过的改动。'),
+            rejudging.value ? statusText.value : '勾选用于批量调整或重判。确认执行包含所有选项卡中未跳过的改动。'),
         ]);
       };
 
@@ -598,41 +663,45 @@ export function createMainPage(ctx, service, { openSettings }) {
           .filter((g) => g.list.length > 0);
         const counts = pendingActionCounts.value;
 
-        return h('section', { class: 'aips-card' }, [
-          h('div', { class: 'aips-card-header' }, [
-            h('div', { class: 'aips-row-gap' }, [
-              h(
-                'button',
-                {
-                  class: ['aips-subtab', previewSubTab.value === 'classify' ? 'is-active' : ''],
-                  onClick: () => (previewSubTab.value = 'classify'),
-                },
-                `待归类 (${snap.predictions.length})`
-              ),
-              h(
-                'button',
-                {
-                  class: ['aips-subtab', previewSubTab.value === 'cleanup' ? 'is-active' : ''],
-                  disabled: busy.value,
-                  onClick: () => (previewSubTab.value = 'cleanup'),
-                },
-                `待清理 (${removals.value.length})`
-              ),
+        return h('section', { class: 'aips-card aips-preview' }, [
+          h('div', { class: 'aips-preview-tools' }, [
+            h('div', { class: 'aips-card-header' }, [
+              h('div', { class: 'aips-row-gap' }, [
+                h(
+                  'button',
+                  {
+                    class: ['aips-subtab', previewSubTab.value === 'classify' ? 'is-active' : ''],
+                    onClick: () => (previewSubTab.value = 'classify'),
+                  },
+                  `待归类 (${snap.predictions.length})`
+                ),
+                h(
+                  'button',
+                  {
+                    class: ['aips-subtab', previewSubTab.value === 'cleanup' ? 'is-active' : ''],
+                    disabled: busy.value,
+                    onClick: () => (previewSubTab.value = 'cleanup'),
+                  },
+                  `待清理 (${removals.value.length})`
+                ),
+              ]),
+              h('div', { class: 'aips-row-gap' }, [
+                draftStatus.value ? h('span', { class: 'aips-muted aips-text-xs' }, draftStatus.value) : null,
+                h('button', { class: 'aips-btn aips-btn-sm', disabled: busy.value, onClick: () => (previewOpen.value = false) }, '关闭预览'),
+                h(
+                  'button',
+                  {
+                    class: 'aips-btn aips-btn-sm aips-btn-primary',
+                    disabled: busy.value || (counts.removals === 0 && counts.addEntries === 0 && counts.ignores === 0),
+                    onClick: handleConfirmPreviewExecute,
+                  },
+                  `确认执行（删 ${counts.removals} / 加 ${counts.addEntries}）`
+                ),
+              ]),
             ]),
-            h('div', { class: 'aips-row-gap' }, [
-              h('button', { class: 'aips-btn aips-btn-sm', disabled: busy.value, onClick: () => (previewOpen.value = false) }, '取消'),
-              h(
-                'button',
-                {
-                  class: 'aips-btn aips-btn-sm aips-btn-primary',
-                  disabled: busy.value || (counts.removals === 0 && counts.addEntries === 0 && counts.ignores === 0),
-                  onClick: handleConfirmPreviewExecute,
-                },
-                `确认执行（删 ${counts.removals} / 加 ${counts.addEntries}）`
-              ),
-            ]),
-          ]),
 
+            previewSubTab.value === 'classify' && snap.predictions.length ? renderReviewBar() : null,
+          ]),
           snap.diff.circuitBreaker.tripped
             ? h('div', { class: 'aips-alert aips-alert-danger aips-mb-8' }, `⚠️ ${snap.diff.circuitBreaker.reason}`)
             : null,
@@ -647,7 +716,6 @@ export function createMainPage(ctx, service, { openSettings }) {
             }, `重试全部失败项（${failedTracks.value.length}）`) : null,
           ]) : null,
 
-          previewSubTab.value === 'classify' && snap.predictions.length ? renderReviewBar() : null,
           previewSubTab.value === 'classify'
             ? visibleTracks.value.length === 0
               ? h('p', { class: 'aips-muted aips-text-sm', role: 'tabpanel' },
@@ -666,7 +734,7 @@ export function createMainPage(ctx, service, { openSettings }) {
                         h('div', { class: 'aips-track-top' }, [
                           h('div', { class: 'aips-track-title-row' }, [
                             h('input', {
-                              type: 'checkbox', class: 'aips-track-pick', 'aria-label': '选择重判 ' + (f.title || item.track.name),
+                              type: 'checkbox', class: 'aips-track-pick', 'aria-label': '选择歌曲 ' + (f.title || item.track.name),
                               checked: picked.value.has(item.trackKey), disabled: busy.value || !canRejudge(item),
                               onChange: (e) => {
                                 if (e.target.checked) picked.value.add(item.trackKey);
@@ -711,6 +779,7 @@ export function createMainPage(ctx, service, { openSettings }) {
                                   picked.value.delete(item.trackKey);
                                   item.skipped = !item.skipped;
                                   if (item.skipped) item.ignorePermanent = false;
+                                  saveDraft();
                                 },
                               },
                               item.skipped ? '已跳过' : '跳过'
@@ -724,6 +793,7 @@ export function createMainPage(ctx, service, { openSettings }) {
                                   picked.value.delete(item.trackKey);
                                   item.ignorePermanent = !item.ignorePermanent;
                                   if (item.ignorePermanent) item.skipped = false;
+                                  saveDraft();
                                 },
                               },
                               item.ignorePermanent ? '已忽略' : '永久忽略'
@@ -752,7 +822,7 @@ export function createMainPage(ctx, service, { openSettings }) {
                                         alreadyIn ? 'is-existing' : '',
                                         prof.isExclusive ? 'is-exclusive' : '',
                                       ],
-                                      disabled: busy.value,
+                                      disabled: busy.value || alreadyIn || !canRejudge(item),
                                       onClick: () => togglePlaylistForPrediction(item, prof),
                                     },
                                     `${prof.name.replace(/^【AI】/, '')}${alreadyIn ? '(已有)' : ''}`
@@ -773,8 +843,8 @@ export function createMainPage(ctx, service, { openSettings }) {
                         h('input', {
                           type: 'checkbox',
                           checked: !snap.diff.circuitBreaker.tripped && rm.selected,
-                          disabled: snap.diff.circuitBreaker.tripped,
-                          onChange: (e) => (rm.selected = e.target.checked),
+                          disabled: busy.value || snap.diff.circuitBreaker.tripped,
+                          onChange: (e) => { rm.selected = e.target.checked; saveDraft(); },
                         }),
                         h('span', { class: 'aips-badge aips-badge-danger' }, rm.listName),
                         h('span', { class: 'aips-text-sm' }, rm.track.name),

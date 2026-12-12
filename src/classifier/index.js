@@ -169,6 +169,7 @@ export class ClassificationOrchestrator {
       if (!hit || hit.playlists.length === 0) continue;
       const checked = constrain(item, hit.playlists, enabledProfiles);
       if (checked.listIds.length > 0) {
+        item.rejudged = true;
         item.requestFailed = false;
         item.manuallyEdited = false;
         item.selectedListIds = checked.listIds;

@@ -46,3 +46,26 @@ export function applyManualSelection(item, listIds, profiles) {
   item.skipped = false;
   item.ignorePermanent = false;
 }
+
+// 批量操作与单曲点击共用独占约束，已有归属的取消交由清理或复查处理。
+export function editTargets(items, target, profiles, operation) {
+  const id = String(target.listId);
+  const exclusive = new Set(profiles.filter((p) => p.isExclusive).map((p) => String(p.listId)));
+  let changed = 0;
+  for (const item of items) {
+    if (item.localUnhearted || item.skipped || item.ignorePermanent ||
+        item.existingPlaylists.some((p) => String(p.listId) === id)) continue;
+    const ids = new Set(item.selectedListIds.map(String));
+    const remove = operation === 'remove' || (operation === 'toggle' && ids.has(id));
+    if (remove !== ids.has(id)) continue;
+    if (remove) ids.delete(id);
+    else {
+      if (target.isExclusive) ids.clear();
+      else for (const other of exclusive) ids.delete(other);
+      ids.add(id);
+    }
+    applyManualSelection(item, [...ids], profiles);
+    changed++;
+  }
+  return changed;
+}

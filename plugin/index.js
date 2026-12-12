@@ -207,6 +207,235 @@ __exports.usageLabel = usageLabel;
 
 });
 
+__define("./classifier/rules.js", (__require, __exports) => {
+/**
+ * 对任意来源（本地模型或云端大模型）的分类结果执行结构约束校验：
+ * 1. 白名单过滤：仅保留当前启用的【AI】歌单
+ * 2. 独占互斥约束：一旦包含独占歌单，剔除所有非独占歌单
+ * 3. 维度完整性检查：计算是否有未覆盖的必选普通维度
+ */
+function enforcePlaylistConstraints(selectedListIds, profiles, requiredDimensions = null) {
+  const enabledProfiles = (profiles || []).filter((p) => p.enabled !== false);
+  const byId = new Map(enabledProfiles.map((p) => [String(p.listId), p]));
+  const byName = new Map(enabledProfiles.map((p) => [p.name, p]));
+
+  // 支持传入 listId 或歌单名，统一规范为 listId
+  const normalizedIds = [];
+  const seen = new Set();
+  for (const raw of selectedListIds || []) {
+    const key = String(raw || '').trim();
+    const prof = byId.get(key) || byName.get(key);
+    if (!prof) continue;
+    const id = String(prof.listId);
+    if (!seen.has(id)) {
+      seen.add(id);
+      normalizedIds.push(id);
+    }
+  }
+
+  // 独占互斥规则
+  const exclusiveSelected = normalizedIds.filter((id) => byId.get(id)?.isExclusive);
+  if (exclusiveSelected.length > 0) {
+    return {
+      listIds: [exclusiveSelected[0]],
+      isExclusiveResult: true,
+      missingDimensions: [],
+      valid: true,
+    };
+  }
+
+  // 检查普通维度覆盖情况
+  const normalDims =
+    requiredDimensions ||
+    [...new Set(enabledProfiles.filter((p) => !p.isExclusive).map((p) => p.dimensionGroup || 'scene'))];
+
+  const coveredDims = new Set(normalizedIds.map((id) => byId.get(id)?.dimensionGroup || 'scene'));
+  const missingDimensions = normalDims.filter((d) => !coveredDims.has(d));
+
+  return {
+    listIds: normalizedIds,
+    isExclusiveResult: false,
+    missingDimensions,
+    valid: normalizedIds.length > 0 && missingDimensions.length === 0,
+  };
+}
+
+__exports.enforcePlaylistConstraints = enforcePlaylistConstraints;
+
+});
+
+__define("./sync/preview.js", (__require, __exports) => {
+const { enforcePlaylistConstraints } = __require("./classifier/rules.js");
+
+// 为可能转入独占专题的歌曲保存原歌单中的精确记录。别名匹配或重复记录留待下次体检。
+function prepareMoves(predictions, lists) {
+  const originals = new Map();
+  for (const list of lists) {
+    const rows = new Map();
+    for (const track of list.tracks) {
+      rows.set(track.trackKey, rows.has(track.trackKey) ? null : track);
+    }
+    originals.set(list.listId, rows);
+  }
+  for (const item of predictions) {
+    item.moveRows = [];
+    for (const { listId, name } of item.existingPlaylists) {
+      const track = originals.get(listId)?.get(item.trackKey);
+      if (!track?.fileId) continue;
+      item.moveRows.push({
+        id: `move:${listId}:${track.fileId}`, listId, listName: name, fileId: track.fileId, track,
+        reasonType: 'exclusive_move', reasonText: '转入独占专题后移出', selected: true,
+      });
+    }
+  }
+}
+
+function previewRemovals(snap, forExecution = false) {
+  const rows = [...snap.diff.allRemovals];
+  const exclusive = new Set(snap.profiles.filter((p) => p.isExclusive && p.enabled !== false).map((p) => p.listId));
+  for (const item of snap.predictions) {
+    if (item.skipped || item.ignorePermanent || item.localUnhearted || !item.moveRows?.length) continue;
+    const target = item.selectedListIds.find((id) => exclusive.has(id));
+    if (!target) continue;
+    for (const row of item.moveRows) {
+      rows.push(forExecution ? { ...row, requiredLists: [target] } : row);
+    }
+  }
+  return rows;
+}
+
+function applyManualSelection(item, listIds, profiles) {
+  item.selectedListIds = [...new Set(listIds)];
+  const checked = enforcePlaylistConstraints(item.selectedListIds, profiles, item.missingDimensions);
+  item.needsReview = item.localUnhearted || !checked.valid;
+  item.manuallyEdited = true;
+  item.source = 'manual';
+  item.skipped = false;
+  item.ignorePermanent = false;
+}
+
+// 批量操作与单曲点击共用独占约束，已有归属的取消交由清理或复查处理。
+function editTargets(items, target, profiles, operation) {
+  const id = String(target.listId);
+  const exclusive = new Set(profiles.filter((p) => p.isExclusive).map((p) => String(p.listId)));
+  let changed = 0;
+  for (const item of items) {
+    if (item.localUnhearted || item.skipped || item.ignorePermanent ||
+        item.existingPlaylists.some((p) => String(p.listId) === id)) continue;
+    const ids = new Set(item.selectedListIds.map(String));
+    const remove = operation === 'remove' || (operation === 'toggle' && ids.has(id));
+    if (remove !== ids.has(id)) continue;
+    if (remove) ids.delete(id);
+    else {
+      if (target.isExclusive) ids.clear();
+      else for (const other of exclusive) ids.delete(other);
+      ids.add(id);
+    }
+    applyManualSelection(item, [...ids], profiles);
+    changed++;
+  }
+  return changed;
+}
+
+__exports.prepareMoves = prepareMoves;
+__exports.previewRemovals = previewRemovals;
+__exports.applyManualSelection = applyManualSelection;
+__exports.editTargets = editTargets;
+
+});
+
+__define("./storage/drafts.js", (__require, __exports) => {
+const { applyManualSelection } = __require("./sync/preview.js");
+
+const DAY = 86400000;
+const keyFor = (userId) => 'preview:v1:' + userId;
+const context = (snap) => JSON.stringify([
+  snap.ruleVersion, snap.profiles.map((p) => [p.listId, p.globalId, p.name, p.dimensionGroup, p.isExclusive, p.enabled]).sort(),
+]);
+const membership = (item) => item.existingPlaylists.map((p) => p.listId).sort().join(',');
+const rowKey = (row) => JSON.stringify([row.id, row.track.trackKey]);
+
+class PreviewDrafts {
+  constructor(db) {
+    this.db = db;
+    this.writes = Promise.resolve();
+  }
+
+  async available() {
+    await this.writes;
+    const res = await this.db.db.get(
+      "SELECT 1 AS found FROM kv_store WHERE key GLOB 'preview:v1:*' AND value_json != 'null' AND updated_at > ? LIMIT 1",
+      [Date.now() - DAY]
+    );
+    return !!res?.row?.found;
+  }
+
+  async read(userId) {
+    await this.writes;
+    const draft = await this.db.getKv(keyFor(userId));
+    return draft && Number.isFinite(draft.at) && Date.now() - draft.at < DAY ? draft : null;
+  }
+
+  write(userId, draft) {
+    const saving = this.writes.then(() => this.db.setKv(keyFor(userId), draft));
+    this.writes = saving.catch(() => {});
+    return saving;
+  }
+
+  save(snap) {
+    const edits = [];
+    const exclusions = snap.diff.allRemovals.filter((r) => !r.selected).map(rowKey);
+    for (const p of snap.predictions) {
+      if (p.localUnhearted) continue;
+      for (const row of p.moveRows || []) if (!row.selected) exclusions.push(rowKey(row));
+      if (!p.manuallyEdited && !p.skipped && !p.ignorePermanent && !p.rejudged) continue;
+      edits.push({
+        key: p.trackKey, fileId: p.track.fileId, membership: membership(p),
+        ids: p.manuallyEdited || p.rejudged ? [...p.selectedListIds] : null, manual: !!p.manuallyEdited,
+        review: !!p.needsReview, skip: !!p.skipped, ignore: !!p.ignorePermanent,
+      });
+    }
+    const draft = edits.length || exclusions.length ? { at: Date.now(), context: context(snap), edits, exclusions } : null;
+    return this.write(snap.userId, draft).then(() => !!draft);
+  }
+
+  restore(snap, draft) {
+    if (context(snap) !== draft.context) throw new Error('歌单或分组说明已更改，请重新扫描');
+    const byKey = new Map(draft.edits.map((row) => [row.key, row]));
+    const valid = new Set(snap.profiles.filter((p) => p.enabled !== false).map((p) => p.listId));
+    const exclusions = new Set(draft.exclusions);
+    let count = 0;
+    const restoreRemoval = (row) => {
+      if (exclusions.has(rowKey(row))) { row.selected = false; count++; }
+    };
+    snap.diff.allRemovals.forEach(restoreRemoval);
+    for (const p of snap.predictions) {
+      (p.moveRows || []).forEach(restoreRemoval);
+      const edit = byKey.get(p.trackKey);
+      if (!edit || p.localUnhearted || p.track.fileId !== edit.fileId || edit.membership !== membership(p)) continue;
+      if (edit.ids) {
+        if (!edit.ids.every((id) => valid.has(id))) continue;
+        if (edit.manual) applyManualSelection(p, edit.ids, snap.profiles);
+        else {
+          p.selectedListIds = edit.ids;
+          p.source = 'llm-cache';
+          p.needsReview = edit.review;
+          p.rejudged = true;
+          p.requestFailed = false;
+        }
+      }
+      p.skipped = edit.skip;
+      p.ignorePermanent = edit.ignore;
+      count++;
+    }
+    return { count, skipped: draft.edits.length + draft.exclusions.length - count };
+  }
+}
+
+__exports.PreviewDrafts = PreviewDrafts;
+
+});
+
 __define("./classifier/promptBuilder.js", (__require, __exports) => {
 const { DIMENSION_LABELS } = __require("./constants.js");
 
@@ -718,6 +947,7 @@ class PluginDatabase {
   async pruneExpiredCaches(now = Date.now()) {
     const day = 86400000;
     await this._execTxChunked([
+      { sql: "DELETE FROM kv_store WHERE key GLOB 'preview:v1:*' AND updated_at < ?", params: [now - day] },
       { sql: "DELETE FROM kv_store WHERE key GLOB 'scan:v1:*' AND updated_at < ?", params: [now - day] },
       { sql: "DELETE FROM kv_store WHERE key GLOB 'remote_models:*' AND updated_at < ?", params: [now - 7 * day] },
       { sql: 'DELETE FROM album_cache WHERE updated_at < ?', params: [now - 30 * day] },
@@ -2275,63 +2505,6 @@ __exports.extractTrackFeature = extractTrackFeature;
 
 });
 
-__define("./classifier/rules.js", (__require, __exports) => {
-/**
- * 对任意来源（本地模型或云端大模型）的分类结果执行结构约束校验：
- * 1. 白名单过滤：仅保留当前启用的【AI】歌单
- * 2. 独占互斥约束：一旦包含独占歌单，剔除所有非独占歌单
- * 3. 维度完整性检查：计算是否有未覆盖的必选普通维度
- */
-function enforcePlaylistConstraints(selectedListIds, profiles, requiredDimensions = null) {
-  const enabledProfiles = (profiles || []).filter((p) => p.enabled !== false);
-  const byId = new Map(enabledProfiles.map((p) => [String(p.listId), p]));
-  const byName = new Map(enabledProfiles.map((p) => [p.name, p]));
-
-  // 支持传入 listId 或歌单名，统一规范为 listId
-  const normalizedIds = [];
-  const seen = new Set();
-  for (const raw of selectedListIds || []) {
-    const key = String(raw || '').trim();
-    const prof = byId.get(key) || byName.get(key);
-    if (!prof) continue;
-    const id = String(prof.listId);
-    if (!seen.has(id)) {
-      seen.add(id);
-      normalizedIds.push(id);
-    }
-  }
-
-  // 独占互斥规则
-  const exclusiveSelected = normalizedIds.filter((id) => byId.get(id)?.isExclusive);
-  if (exclusiveSelected.length > 0) {
-    return {
-      listIds: [exclusiveSelected[0]],
-      isExclusiveResult: true,
-      missingDimensions: [],
-      valid: true,
-    };
-  }
-
-  // 检查普通维度覆盖情况
-  const normalDims =
-    requiredDimensions ||
-    [...new Set(enabledProfiles.filter((p) => !p.isExclusive).map((p) => p.dimensionGroup || 'scene'))];
-
-  const coveredDims = new Set(normalizedIds.map((id) => byId.get(id)?.dimensionGroup || 'scene'));
-  const missingDimensions = normalDims.filter((d) => !coveredDims.has(d));
-
-  return {
-    listIds: normalizedIds,
-    isExclusiveResult: false,
-    missingDimensions,
-    valid: normalizedIds.length > 0 && missingDimensions.length === 0,
-  };
-}
-
-__exports.enforcePlaylistConstraints = enforcePlaylistConstraints;
-
-});
-
 __define("./classifier/localModel.js", (__require, __exports) => {
 const { getTrackMatchKeys } = __require("./kugou/client.js");
 const { enforcePlaylistConstraints } = __require("./classifier/rules.js");
@@ -3293,6 +3466,7 @@ class ClassificationOrchestrator {
       if (!hit || hit.playlists.length === 0) continue;
       const checked = constrain(item, hit.playlists, enabledProfiles);
       if (checked.listIds.length > 0) {
+        item.rejudged = true;
         item.requestFailed = false;
         item.manuallyEdited = false;
         item.selectedListIds = checked.listIds;
@@ -3309,62 +3483,6 @@ class ClassificationOrchestrator {
 }
 
 __exports.ClassificationOrchestrator = ClassificationOrchestrator;
-
-});
-
-__define("./sync/preview.js", (__require, __exports) => {
-const { enforcePlaylistConstraints } = __require("./classifier/rules.js");
-
-// 为可能转入独占专题的歌曲保存原歌单中的精确记录。别名匹配或重复记录留待下次体检。
-function prepareMoves(predictions, lists) {
-  const originals = new Map();
-  for (const list of lists) {
-    const rows = new Map();
-    for (const track of list.tracks) {
-      rows.set(track.trackKey, rows.has(track.trackKey) ? null : track);
-    }
-    originals.set(list.listId, rows);
-  }
-  for (const item of predictions) {
-    item.moveRows = [];
-    for (const { listId, name } of item.existingPlaylists) {
-      const track = originals.get(listId)?.get(item.trackKey);
-      if (!track?.fileId) continue;
-      item.moveRows.push({
-        id: `move:${listId}:${track.fileId}`, listId, listName: name, fileId: track.fileId, track,
-        reasonType: 'exclusive_move', reasonText: '转入独占专题后移出', selected: true,
-      });
-    }
-  }
-}
-
-function previewRemovals(snap, forExecution = false) {
-  const rows = [...snap.diff.allRemovals];
-  const exclusive = new Set(snap.profiles.filter((p) => p.isExclusive && p.enabled !== false).map((p) => p.listId));
-  for (const item of snap.predictions) {
-    if (item.skipped || item.ignorePermanent || item.localUnhearted || !item.moveRows?.length) continue;
-    const target = item.selectedListIds.find((id) => exclusive.has(id));
-    if (!target) continue;
-    for (const row of item.moveRows) {
-      rows.push(forExecution ? { ...row, requiredLists: [target] } : row);
-    }
-  }
-  return rows;
-}
-
-function applyManualSelection(item, listIds, profiles) {
-  item.selectedListIds = [...new Set(listIds)];
-  const checked = enforcePlaylistConstraints(item.selectedListIds, profiles, item.missingDimensions);
-  item.needsReview = item.localUnhearted || !checked.valid;
-  item.manuallyEdited = true;
-  item.source = 'manual';
-  item.skipped = false;
-  item.ignorePermanent = false;
-}
-
-__exports.prepareMoves = prepareMoves;
-__exports.previewRemovals = previewRemovals;
-__exports.applyManualSelection = applyManualSelection;
 
 });
 
@@ -4698,6 +4816,7 @@ __exports.ConfigSync = ConfigSync;
 __define("./service.js", (__require, __exports) => {
 const { DEFAULT_LLM_PROFILE } = __require("./constants.js");
 const { runBatches, usageMeter } = __require("./classifier/batches.js");
+const { PreviewDrafts } = __require("./storage/drafts.js");
 const { ScanCache } = __require("./storage/scanCache.js");
 const { PluginDatabase } = __require("./storage/db.js");
 const { KugouClient } = __require("./kugou/client.js");
@@ -4716,6 +4835,7 @@ class AiPlaylistSyncService {
   constructor(ctx) {
     this.ctx = ctx;
     this.db = new PluginDatabase(ctx);
+    this.drafts = new PreviewDrafts(this.db);
     this.configSync = new ConfigSync(ctx, this.db);
     this.kugou = new KugouClient(ctx);
     this.llmClient = new LlmClient(ctx);
@@ -4735,7 +4855,18 @@ class AiPlaylistSyncService {
 
   async dispose() {
     this.configSync.lock();
+    await this.drafts.writes;
     await this.db.close();
+  }
+
+  async hasCurrentDraft() {
+    if (!await this.drafts.available()) return false;
+    return !!await this.drafts.read(await this.kugou.getCurrentUserId());
+  }
+
+  async discardCurrentDraft() {
+    const userId = await this.kugou.getCurrentUserId();
+    await this.drafts.write(userId, null);
   }
 
   async getActiveLlmProfile(settings) {
@@ -4865,11 +4996,11 @@ class AiPlaylistSyncService {
    * 4. 计算多维度 + 独占互斥 + 永久忽略 Diff
    * 5. 按所选模式（cloud / local）运行分类推荐
    */
-  async scanAndPreview(onStatus = null, signal = null, { full = false } = {}) {
-    return this.withSyncLock(() => this.buildPreview(onStatus, signal, full));
+  async scanAndPreview(onStatus = null, signal = null, { full = false, restore = false } = {}) {
+    return this.withSyncLock(() => this.buildPreview(onStatus, signal, full, restore));
   }
 
-  async buildPreview(onStatus, signal, full) {
+  async buildPreview(onStatus, signal, full, restore) {
     const meter = usageMeter();
     this.lastScanUsage = meter;
     const settings = await this.db.getSettings();
@@ -4880,7 +5011,10 @@ class AiPlaylistSyncService {
     };
 
     const { userId, liked, otherOwned, likedData, aiLoaded, profiles, ignoredTracks, diff, cache } =
-      await this.readLibrary(settings, { full, signal, report });
+      await this.readLibrary(settings, { full: full || restore, signal, report });
+    const draft = restore ? await this.drafts.read(userId) : null;
+    if (restore && !draft) throw new Error('当前账号没有可恢复的草稿');
+    cache.full = full;
 
     const aiMode = settings.classifierMode !== 'local';
     const llmProfile = aiMode ? { ...await this.getActiveLlmProfile(settings), meter } : null;
@@ -4996,7 +5130,7 @@ class AiPlaylistSyncService {
     });
 
     if (profiles.some((p) => p.isExclusive)) prepareMoves(classifyResult.predictions, aiLoaded);
-    this.lastSnapshot = {
+    const snap = {
       scannedAt: Date.now(),
       full,
       usage: meter,
@@ -5019,7 +5153,9 @@ class AiPlaylistSyncService {
       effectiveMode: classifyResult.effectiveMode,
     };
 
-    return this.lastSnapshot;
+    if (draft) snap.restored = this.drafts.restore(snap, draft);
+    this.lastSnapshot = snap;
+    return snap;
   }
 
   /**
@@ -5142,7 +5278,11 @@ class AiPlaylistSyncService {
   }
 
   async runConfirmedSync(onNavigateDetail = null) {
-    return this.withSyncLock(() => this.executePreview(onNavigateDetail));
+    return this.withSyncLock(async () => {
+      const result = await this.executePreview(onNavigateDetail);
+      await this.drafts.write(this.lastSnapshot.userId, null).catch(() => {});
+      return result;
+    });
   }
 
   async executePreview(onNavigateDetail) {
@@ -5864,7 +6004,7 @@ __exports.createRunDetails = createRunDetails;
 });
 
 __define("./ui/MainPage.js", (__require, __exports) => {
-const { applyManualSelection, previewRemovals } = __require("./sync/preview.js");
+const { editTargets, previewRemovals } = __require("./sync/preview.js");
 const { DIMENSION_LABELS, VERSION_LABELS } = __require("./constants.js");
 const { usageLabel } = __require("./classifier/batches.js");
 const { createVirtualList } = __require("./ui/VirtualList.js");
@@ -5932,6 +6072,36 @@ function createMainPage(ctx, service, { openSettings }) {
       const deletingKey = ref('');
       const reviewOnly = ref(false);
       const picked = ref(new Set());
+      const batchTarget = ref('');
+      const draftAvailable = ref(false);
+      const discardPending = ref(false);
+      const discardDraft = async () => {
+        if (!discardPending.value) { discardPending.value = true; return; }
+        busy.value = true;
+        try {
+          await service.discardCurrentDraft();
+          draftAvailable.value = false;
+          ctx.toast.info('已清除本机草稿');
+        } catch {
+          ctx.toast.danger('草稿未清除，请确认登录状态');
+        } finally {
+          busy.value = false;
+          discardPending.value = false;
+        }
+      };
+      const draftStatus = ref('');
+      let draftChange = 0;
+      const saveDraft = () => {
+        const snap = snapshot.value;
+        if (!snap || !service.drafts) return;
+        const change = ++draftChange;
+        draftStatus.value = '正在保存…';
+        service.drafts.save(snap).then((saved) => {
+          if (change !== draftChange) return;
+          draftAvailable.value = saved;
+          draftStatus.value = saved ? '草稿已保存在本机' : '';
+        }).catch(() => { draftStatus.value = '草稿保存失败，请勿关闭预览'; });
+      };
       const rejudging = ref(false);
       let rejudgeController;
       const canRejudge = (item) => !item.localUnhearted && !item.skipped && !item.ignorePermanent;
@@ -6015,6 +6185,7 @@ function createMainPage(ctx, service, { openSettings }) {
           const s = await service.db.getSettings();
           currentMode.value = s.classifierMode || 'cloud';
           await refreshHistory();
+          if (service.hasCurrentDraft) draftAvailable.value = await service.hasCurrentDraft().catch(() => false);
           if (service.lastSnapshot) {
             snapshot.value = service.lastSnapshot;
           }
@@ -6026,10 +6197,13 @@ function createMainPage(ctx, service, { openSettings }) {
       onMounted(loadInitial);
 
       // ---------- 核心：一键整理（扫描差异 → 展示预览 → 确认后后台执行） ----------
-      const handleScanPreview = async (full = false) => {
+      const handleScanPreview = async (full = false, restore = false) => {
         if (busy.value) return;
         busy.value = true;
         health.reset();
+        batchTarget.value = '';
+        discardPending.value = false;
+        draftStatus.value = '';
         scanning.value = true;
         stopping.value = false;
         canResume.value = false;
@@ -6046,8 +6220,13 @@ function createMainPage(ctx, service, { openSettings }) {
           currentMode.value = s.classifierMode || 'cloud';
           const res = await service.scanAndPreview((msg) => {
             if (!stopping.value) statusText.value = msg;
-          }, scanController.signal, { full });
+          }, scanController.signal, { full, restore });
           snapshot.value = res;
+          if (res.restored) {
+            const { count, skipped } = res.restored;
+            draftStatus.value = `已恢复 ${count} 项` + (skipped ? `，${skipped} 项已变化，未恢复` : '');
+            ctx.toast.info(draftStatus.value);
+          }
           if (res.diff.allRemovals.length === 0 && res.predictions.length === 0) {
             previewOpen.value = false;
             organizeReport.value = {
@@ -6075,23 +6254,22 @@ function createMainPage(ctx, service, { openSettings }) {
       };
 
       const togglePlaylistForPrediction = (item, prof) => {
-        const id = String(prof.listId);
-        const cur = new Set(item.selectedListIds.map(String));
-        const profileById = new Map((snapshot.value?.profiles || []).map((p) => [String(p.listId), p]));
-
-        if (cur.has(id)) {
-          cur.delete(id);
-        } else if (prof.isExclusive) {
-          cur.clear();
-          cur.add(id);
-        } else {
-          for (const existingId of [...cur]) {
-            if (profileById.get(existingId)?.isExclusive) cur.delete(existingId);
-          }
-          cur.add(id);
+        if (editTargets([item], prof, snapshot.value.profiles, 'toggle')) {
+          picked.value.delete(item.trackKey);
+          saveDraft();
         }
-        applyManualSelection(item, [...cur], snapshot.value.profiles);
-        picked.value.delete(item.trackKey);
+      };
+
+      const batchEdit = (operation) => {
+        const profiles = snapshot.value.profiles;
+        const target = profiles.find((p) => p.listId === batchTarget.value);
+        if (!target || busy.value) return;
+        const count = editTargets([...selectedTracks.value], target, profiles, operation);
+        if (count) {
+          picked.value.clear();
+          saveDraft();
+          ctx.toast.info(`已调整 ${count} 首的推荐，请核对后确认执行`);
+        } else ctx.toast.info('没有可调整的推荐，已有歌单归属保持不变');
       };
 
       const handleRejudge = async (items) => {
@@ -6106,6 +6284,7 @@ function createMainPage(ctx, service, { openSettings }) {
             onProgress: (done, total) => { statusText.value = `正在重判，已处理 ${done} / ${total} 首`; },
           });
           for (const key of result.updatedKeys) picked.value.delete(key);
+          if (result.updated) saveDraft();
           const prefix = result.stopped ? '已停止，' : result.failure ? result.failure + '，' : '';
           const message = prefix + `已重判 ${result.updated} / ${items.length} 首`;
           if (result.updated === items.length) ctx.toast.success(message);
@@ -6207,6 +6386,8 @@ function createMainPage(ctx, service, { openSettings }) {
         try {
           const snap = snapshot.value;
           const res = await service.runConfirmedSync();
+          draftAvailable.value = false;
+          draftStatus.value = '';
           finish(res, snap.liked.tracks.length, snap.warnings || []);
         } catch (err) {
           ctx.toast.danger(`同步失败：${err?.message || String(err)}`);
@@ -6266,7 +6447,7 @@ function createMainPage(ctx, service, { openSettings }) {
 
         return h('div', { class: 'aips-home-wrap' }, [
           // 核心一键操作卡片
-          h('section', { class: 'aips-hero-card' }, [
+          h('section', { class: ['aips-hero-card', hasPreview || rep ? 'is-compact' : ''] }, [
             h('div', { class: 'aips-hero-title' }, '一键整理『我喜欢』分类歌单'),
             h(
               'p',
@@ -6293,6 +6474,15 @@ function createMainPage(ctx, service, { openSettings }) {
                 title: '重新读取全部歌单，为待分类曲目重新生成推荐',
                 onClick: () => handleScanPreview(true),
               }, '完整扫描'),
+              draftAvailable.value && !previewOpen.value ? h('button', {
+                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value,
+                title: '重新核对歌单后恢复最近 24 小时内的手动调整，可能重新请求模型',
+                onClick: () => handleScanPreview(false, true),
+              }, '恢复草稿') : null,
+              draftAvailable.value && !previewOpen.value ? h('button', {
+                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value, onClick: discardDraft,
+                onBlur: () => { discardPending.value = false; },
+              }, discardPending.value ? '确认丢弃' : '丢弃草稿') : null,
               h('button', {
                 class: 'aips-btn aips-btn-hero-sub', disabled: busy.value && !health.checking.value,
                 onClick: health.checking.value ? health.stop : health.start,
@@ -6301,7 +6491,7 @@ function createMainPage(ctx, service, { openSettings }) {
             !busy.value && activity ? h('div', { class: 'aips-text-xs aips-muted aips-mt-12' }, activity) : null,
             statusText.value
               ? h('div', { class: 'aips-status-line aips-mt-12' }, statusText.value)
-              : lastRun && !rep
+              : lastRun && !rep && !previewOpen.value
                 ? h(
                     'div',
                     { class: 'aips-text-xs aips-muted aips-mt-12' },
@@ -6426,7 +6616,7 @@ function createMainPage(ctx, service, { openSettings }) {
                   picked.value = new Set(e.target.checked ? selectable.value.map((p) => p.trackKey) : []);
                 },
               }),
-              '全选可重判歌曲',
+              '全选可调整歌曲',
             ]),
             rejudging.value
               ? h('button', { class: 'aips-btn aips-btn-sm', onClick: () => rejudgeController?.abort() }, '停止重判')
@@ -6435,8 +6625,23 @@ function createMainPage(ctx, service, { openSettings }) {
                   onClick: () => handleRejudge(selectedTracks.value),
                 }, `批量重判（${count}）`),
           ]),
+          count && !rejudging.value ? h('div', { class: 'aips-row-gap aips-batch-edit' }, [
+            h('select', {
+              'aria-label': '批量调整目标歌单', class: 'aips-input aips-input-sm', value: batchTarget.value,
+              disabled: busy.value, onChange: (e) => { batchTarget.value = e.target.value; },
+            }, [
+              h('option', { value: '', disabled: true }, '选择目标歌单'),
+              ...snapshot.value.profiles.filter((p) => p.enabled !== false).map((p) =>
+                h('option', { value: p.listId }, p.name + (p.isExclusive ? '（独占）' : ''))),
+            ]),
+            ...[['add', '添加推荐'], ['remove', '取消推荐']].map(([op, title]) => h('button', {
+              type: 'button', class: 'aips-btn aips-btn-sm', disabled: busy.value || !batchTarget.value,
+              onClick: () => batchEdit(op),
+            }, title)),
+            h('span', { class: 'aips-text-xs aips-muted' }, '独占与普通推荐互斥'),
+          ]) : null,
           h('div', { class: 'aips-muted aips-text-xs', role: 'status' },
-            rejudging.value ? statusText.value : '勾选仅用于 AI 重判。确认执行包含所有选项卡中未跳过的改动。'),
+            rejudging.value ? statusText.value : '勾选用于批量调整或重判。确认执行包含所有选项卡中未跳过的改动。'),
         ]);
       };
 
@@ -6464,41 +6669,45 @@ function createMainPage(ctx, service, { openSettings }) {
           .filter((g) => g.list.length > 0);
         const counts = pendingActionCounts.value;
 
-        return h('section', { class: 'aips-card' }, [
-          h('div', { class: 'aips-card-header' }, [
-            h('div', { class: 'aips-row-gap' }, [
-              h(
-                'button',
-                {
-                  class: ['aips-subtab', previewSubTab.value === 'classify' ? 'is-active' : ''],
-                  onClick: () => (previewSubTab.value = 'classify'),
-                },
-                `待归类 (${snap.predictions.length})`
-              ),
-              h(
-                'button',
-                {
-                  class: ['aips-subtab', previewSubTab.value === 'cleanup' ? 'is-active' : ''],
-                  disabled: busy.value,
-                  onClick: () => (previewSubTab.value = 'cleanup'),
-                },
-                `待清理 (${removals.value.length})`
-              ),
+        return h('section', { class: 'aips-card aips-preview' }, [
+          h('div', { class: 'aips-preview-tools' }, [
+            h('div', { class: 'aips-card-header' }, [
+              h('div', { class: 'aips-row-gap' }, [
+                h(
+                  'button',
+                  {
+                    class: ['aips-subtab', previewSubTab.value === 'classify' ? 'is-active' : ''],
+                    onClick: () => (previewSubTab.value = 'classify'),
+                  },
+                  `待归类 (${snap.predictions.length})`
+                ),
+                h(
+                  'button',
+                  {
+                    class: ['aips-subtab', previewSubTab.value === 'cleanup' ? 'is-active' : ''],
+                    disabled: busy.value,
+                    onClick: () => (previewSubTab.value = 'cleanup'),
+                  },
+                  `待清理 (${removals.value.length})`
+                ),
+              ]),
+              h('div', { class: 'aips-row-gap' }, [
+                draftStatus.value ? h('span', { class: 'aips-muted aips-text-xs' }, draftStatus.value) : null,
+                h('button', { class: 'aips-btn aips-btn-sm', disabled: busy.value, onClick: () => (previewOpen.value = false) }, '关闭预览'),
+                h(
+                  'button',
+                  {
+                    class: 'aips-btn aips-btn-sm aips-btn-primary',
+                    disabled: busy.value || (counts.removals === 0 && counts.addEntries === 0 && counts.ignores === 0),
+                    onClick: handleConfirmPreviewExecute,
+                  },
+                  `确认执行（删 ${counts.removals} / 加 ${counts.addEntries}）`
+                ),
+              ]),
             ]),
-            h('div', { class: 'aips-row-gap' }, [
-              h('button', { class: 'aips-btn aips-btn-sm', disabled: busy.value, onClick: () => (previewOpen.value = false) }, '取消'),
-              h(
-                'button',
-                {
-                  class: 'aips-btn aips-btn-sm aips-btn-primary',
-                  disabled: busy.value || (counts.removals === 0 && counts.addEntries === 0 && counts.ignores === 0),
-                  onClick: handleConfirmPreviewExecute,
-                },
-                `确认执行（删 ${counts.removals} / 加 ${counts.addEntries}）`
-              ),
-            ]),
-          ]),
 
+            previewSubTab.value === 'classify' && snap.predictions.length ? renderReviewBar() : null,
+          ]),
           snap.diff.circuitBreaker.tripped
             ? h('div', { class: 'aips-alert aips-alert-danger aips-mb-8' }, `⚠️ ${snap.diff.circuitBreaker.reason}`)
             : null,
@@ -6513,7 +6722,6 @@ function createMainPage(ctx, service, { openSettings }) {
             }, `重试全部失败项（${failedTracks.value.length}）`) : null,
           ]) : null,
 
-          previewSubTab.value === 'classify' && snap.predictions.length ? renderReviewBar() : null,
           previewSubTab.value === 'classify'
             ? visibleTracks.value.length === 0
               ? h('p', { class: 'aips-muted aips-text-sm', role: 'tabpanel' },
@@ -6532,7 +6740,7 @@ function createMainPage(ctx, service, { openSettings }) {
                         h('div', { class: 'aips-track-top' }, [
                           h('div', { class: 'aips-track-title-row' }, [
                             h('input', {
-                              type: 'checkbox', class: 'aips-track-pick', 'aria-label': '选择重判 ' + (f.title || item.track.name),
+                              type: 'checkbox', class: 'aips-track-pick', 'aria-label': '选择歌曲 ' + (f.title || item.track.name),
                               checked: picked.value.has(item.trackKey), disabled: busy.value || !canRejudge(item),
                               onChange: (e) => {
                                 if (e.target.checked) picked.value.add(item.trackKey);
@@ -6577,6 +6785,7 @@ function createMainPage(ctx, service, { openSettings }) {
                                   picked.value.delete(item.trackKey);
                                   item.skipped = !item.skipped;
                                   if (item.skipped) item.ignorePermanent = false;
+                                  saveDraft();
                                 },
                               },
                               item.skipped ? '已跳过' : '跳过'
@@ -6590,6 +6799,7 @@ function createMainPage(ctx, service, { openSettings }) {
                                   picked.value.delete(item.trackKey);
                                   item.ignorePermanent = !item.ignorePermanent;
                                   if (item.ignorePermanent) item.skipped = false;
+                                  saveDraft();
                                 },
                               },
                               item.ignorePermanent ? '已忽略' : '永久忽略'
@@ -6618,7 +6828,7 @@ function createMainPage(ctx, service, { openSettings }) {
                                         alreadyIn ? 'is-existing' : '',
                                         prof.isExclusive ? 'is-exclusive' : '',
                                       ],
-                                      disabled: busy.value,
+                                      disabled: busy.value || alreadyIn || !canRejudge(item),
                                       onClick: () => togglePlaylistForPrediction(item, prof),
                                     },
                                     `${prof.name.replace(/^【AI】/, '')}${alreadyIn ? '(已有)' : ''}`
@@ -6639,8 +6849,8 @@ function createMainPage(ctx, service, { openSettings }) {
                         h('input', {
                           type: 'checkbox',
                           checked: !snap.diff.circuitBreaker.tripped && rm.selected,
-                          disabled: snap.diff.circuitBreaker.tripped,
-                          onChange: (e) => (rm.selected = e.target.checked),
+                          disabled: busy.value || snap.diff.circuitBreaker.tripped,
+                          onChange: (e) => { rm.selected = e.target.checked; saveDraft(); },
                         }),
                         h('span', { class: 'aips-badge aips-badge-danger' }, rm.listName),
                         h('span', { class: 'aips-text-sm' }, rm.track.name),

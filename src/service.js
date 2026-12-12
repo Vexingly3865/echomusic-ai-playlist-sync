@@ -1,5 +1,6 @@
 import { DEFAULT_LLM_PROFILE } from './constants.js';
 import { runBatches, usageMeter } from './classifier/batches.js';
+import { PreviewDrafts } from './storage/drafts.js';
 import { ScanCache } from './storage/scanCache.js';
 import { PluginDatabase } from './storage/db.js';
 import { KugouClient } from './kugou/client.js';
@@ -18,6 +19,7 @@ export class AiPlaylistSyncService {
   constructor(ctx) {
     this.ctx = ctx;
     this.db = new PluginDatabase(ctx);
+    this.drafts = new PreviewDrafts(this.db);
     this.configSync = new ConfigSync(ctx, this.db);
     this.kugou = new KugouClient(ctx);
     this.llmClient = new LlmClient(ctx);
@@ -37,7 +39,18 @@ export class AiPlaylistSyncService {
 
   async dispose() {
     this.configSync.lock();
+    await this.drafts.writes;
     await this.db.close();
+  }
+
+  async hasCurrentDraft() {
+    if (!await this.drafts.available()) return false;
+    return !!await this.drafts.read(await this.kugou.getCurrentUserId());
+  }
+
+  async discardCurrentDraft() {
+    const userId = await this.kugou.getCurrentUserId();
+    await this.drafts.write(userId, null);
   }
 
   async getActiveLlmProfile(settings) {
@@ -167,11 +180,11 @@ export class AiPlaylistSyncService {
    * 4. 计算多维度 + 独占互斥 + 永久忽略 Diff
    * 5. 按所选模式（cloud / local）运行分类推荐
    */
-  async scanAndPreview(onStatus = null, signal = null, { full = false } = {}) {
-    return this.withSyncLock(() => this.buildPreview(onStatus, signal, full));
+  async scanAndPreview(onStatus = null, signal = null, { full = false, restore = false } = {}) {
+    return this.withSyncLock(() => this.buildPreview(onStatus, signal, full, restore));
   }
 
-  async buildPreview(onStatus, signal, full) {
+  async buildPreview(onStatus, signal, full, restore) {
     const meter = usageMeter();
     this.lastScanUsage = meter;
     const settings = await this.db.getSettings();
@@ -182,7 +195,10 @@ export class AiPlaylistSyncService {
     };
 
     const { userId, liked, otherOwned, likedData, aiLoaded, profiles, ignoredTracks, diff, cache } =
-      await this.readLibrary(settings, { full, signal, report });
+      await this.readLibrary(settings, { full: full || restore, signal, report });
+    const draft = restore ? await this.drafts.read(userId) : null;
+    if (restore && !draft) throw new Error('当前账号没有可恢复的草稿');
+    cache.full = full;
 
     const aiMode = settings.classifierMode !== 'local';
     const llmProfile = aiMode ? { ...await this.getActiveLlmProfile(settings), meter } : null;
@@ -298,7 +314,7 @@ export class AiPlaylistSyncService {
     });
 
     if (profiles.some((p) => p.isExclusive)) prepareMoves(classifyResult.predictions, aiLoaded);
-    this.lastSnapshot = {
+    const snap = {
       scannedAt: Date.now(),
       full,
       usage: meter,
@@ -321,7 +337,9 @@ export class AiPlaylistSyncService {
       effectiveMode: classifyResult.effectiveMode,
     };
 
-    return this.lastSnapshot;
+    if (draft) snap.restored = this.drafts.restore(snap, draft);
+    this.lastSnapshot = snap;
+    return snap;
   }
 
   /**
@@ -444,7 +462,11 @@ export class AiPlaylistSyncService {
   }
 
   async runConfirmedSync(onNavigateDetail = null) {
-    return this.withSyncLock(() => this.executePreview(onNavigateDetail));
+    return this.withSyncLock(async () => {
+      const result = await this.executePreview(onNavigateDetail);
+      await this.drafts.write(this.lastSnapshot.userId, null).catch(() => {});
+      return result;
+    });
   }
 
   async executePreview(onNavigateDetail) {
