@@ -102,7 +102,8 @@ export class AiPlaylistSyncService {
     const profiles = await this.db.syncPlaylistProfilesFromRemote(
       aiLoaded,
       settings.defaultPinCountForEra ?? 3,
-      settings.playlistGroups
+      settings.playlistGroups,
+      settings.playlistRules
     );
     const ignoredTracks = await this.db.getIgnoredTracks();
     const lastLikedCount = await this.db.getLastLikedCount();
@@ -158,7 +159,7 @@ export class AiPlaylistSyncService {
     }
 
     // 训练本地模型（供本地分类与大模型 Few-shot 检索）
-    const feedback = await this.db.getRecentFeedback(500);
+    const feedback = await this.db.getRecentFeedback();
     const trainingDataset = buildTrainingDataset(likedData.tracks, aiLoaded, featureMap, feedback);
     this.localModel.fit(trainingDataset, profiles);
 
@@ -225,6 +226,7 @@ export class AiPlaylistSyncService {
       scannedAt: Date.now(),
       userId,
       playlistGroups: { ...settings.playlistGroups },
+      ruleVersion: JSON.stringify(settings.playlistRules || {}),
       liked: { ...liked, listVer: likedData.listVer, tracks: likedData.tracks },
       aiPlaylists: aiLoaded,
       otherOwned,
@@ -306,14 +308,14 @@ export class AiPlaylistSyncService {
       if (item.skipped) continue;
       if (!item.selectedListIds?.length) continue;
 
-      feedbackEntries.push({
+      if (item.manuallyEdited) feedbackEntries.push({
         trackKey: item.track.trackKey,
         hash: item.track.hash,
         mixId: item.track.mixId,
         name: item.track.name,
         singers: item.track.singers,
         assignedPlaylists: item.selectedListIds,
-        source: item.source || 'manual',
+        source: 'manual',
       });
 
       for (const listId of item.selectedListIds) {
@@ -352,6 +354,9 @@ export class AiPlaylistSyncService {
 
   checkPreviewGroups(settings) {
     const snap = this.lastSnapshot;
+    if (snap.ruleVersion && snap.ruleVersion !== JSON.stringify(settings.playlistRules || {})) {
+      throw new Error('歌单规则已更改，请重新扫描并核对预览');
+    }
     if (snap.profiles.some((p) => snap.playlistGroups?.[p.listId] !== settings.playlistGroups?.[p.listId])) {
       throw new Error('歌单分组已更改，请重新点击「一键整理歌单」并确认最新预览');
     }

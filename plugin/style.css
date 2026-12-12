@@ -715,11 +715,15 @@
 .aips-settings-list > :last-child { border-bottom: none; }
 .aips-playlist-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(72px, 19%) minmax(120px, 23%);
+  grid-template-columns: minmax(0, 1fr) minmax(64px, 16%) minmax(110px, 22%) 50px;
   gap: 12px;
   align-items: center;
 }
 .aips-last-group, .aips-list-head { color: var(--aips-text-sub); }
+.aips-rule-fields { display: grid; grid-column: 1 / -1; gap: 10px; min-width: 0; padding: 8px 0; }
+.aips-rule-fields textarea { height: auto; resize: vertical; }
+.aips-rule-fields .aips-btn { justify-self: start; }
+.aips-rule-fields .aips-field { min-width: 0; gap: 5px; }
 .aips-playlist-row.aips-list-head {
   background: var(--aips-subtle-bg);
   font-size: 12px;
@@ -884,7 +888,7 @@
 @container (max-width: 520px) {
   .aips-settings-topbar { padding: 12px 12px 0; }
   .aips-settings-pane { padding: 12px; }
-  .aips-playlist-row { grid-template-columns: minmax(0, 1fr) 110px; }
+  .aips-playlist-row { grid-template-columns: minmax(0, 1fr) 110px 46px; }
   .aips-playlist-row, .aips-ignored-row { padding: 9px; gap: 8px; }
   .aips-playlist-row > :nth-child(2) { display: none; }
   .aips-setting-name { gap: 7px; }
@@ -896,6 +900,8 @@
   .aips-cloud-row { padding: 10px 8px; gap: 4px; font-size: 12px; }
 }
 @container (max-width: 380px) {
+  .aips-playlist-row { grid-template-columns: minmax(0, 1fr) 92px 44px; }
+  .aips-playlist-row .aips-group-icon { display: none; }
   .aips-settings-heading h2 svg, .aips-setting-name > .aips-muted { display: none; }
   .aips-settings-heading .aips-btn { padding-inline: 10px; }
   .aips-settings-heading, .aips-profile-row { gap: 6px; }

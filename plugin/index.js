@@ -20,6 +20,7 @@ const DB_NAME = 'sync-db';
 const DEFAULT_SETTINGS = {
   prefix: '【AI】',
   playlistGroups: {}, // 按歌单 ID 保存手动分组，未指定则自动识别
+  playlistRules: {},
   classifierMode: 'cloud', // 'cloud' | 'local'
   circuitBreakerDropRatio: 0.2,
   batchSizeAdd: 35,
@@ -134,6 +135,10 @@ __exports.DEFAULT_LLM_PROFILE = DEFAULT_LLM_PROFILE;
 
 __define("./storage/db.js", (__require, __exports) => {
 const { DB_NAME, DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, KNOWN_PLAYLIST_PRESETS, PLAYLIST_GROUPS } = __require("./constants.js");
+
+function ruleTerms(value) {
+  return [...new Set(String(value || '').split(/[,，、;；\n]/).map((s) => s.trim()).filter(Boolean))];
+}
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS kv_store (
@@ -427,7 +432,7 @@ class PluginDatabase {
    * - 若某歌单曲目数 >= 3 且与其他所有【AI】歌单的重合率 < 5%（例如独立专题歌单），自动识别为独占歌单；
    * - 若年代歌单尚未锁定置顶曲目，自动记录当前前 N 首（默认 3 首）为置顶代表曲。
    */
-  async syncPlaylistProfilesFromRemote(remotePlaylists, defaultEraPinCount = 3, playlistGroups = {}) {
+  async syncPlaylistProfilesFromRemote(remotePlaylists, defaultEraPinCount = 3, playlistGroups = {}, rules = {}) {
     const existingList = await this.getPlaylistProfiles();
     const byId = new Map(existingList.map((p) => [String(p.listId), p]));
 
@@ -476,6 +481,7 @@ class PluginDatabase {
             : 'scene';
 
       const manualGroup = playlistGroups?.[id];
+      const rule = rules[id] || {};
       const group = Object.hasOwn(PLAYLIST_GROUPS, manualGroup) ? manualGroup : inferredGroup;
       let pinnedTracks = group === 'era' ? old?.pinnedTracks || [] : [];
       const targetPinCount = group === 'era' ? (preset?.pinCount || defaultEraPinCount) : 0;
@@ -498,9 +504,9 @@ class PluginDatabase {
         dimensionGroup: group,
         isExclusive: group === 'exclusive',
         enabled: true,
-        description: '',
-        keywords: [],
-        excludeKeywords: [],
+        description: rule.description?.trim() || '',
+        keywords: ruleTerms(rule.keywords),
+        excludeKeywords: ruleTerms(rule.excludeKeywords),
         pinnedTracks,
         lastCount: tracks.length,
         avgBpm,
@@ -720,7 +726,7 @@ class PluginDatabase {
   }
 
   // 仅替换明确选择的配置项。清空和重建必须在同一事务内，避免中途失败丢失密钥。
-  async restoreConfig({ models, playlistGroups, ignoredTracks }) {
+  async restoreConfig({ models, playlistGroups, playlistRules, ignoredTracks }) {
     const settings = await this.getSettings(true);
     const statements = [];
     if (models) {
@@ -733,7 +739,8 @@ class PluginDatabase {
       );
     }
     if (playlistGroups) settings.playlistGroups = playlistGroups;
-    if (models || playlistGroups) statements.push(this._kvStatement('settings', settings));
+    if (playlistRules) settings.playlistRules = playlistRules;
+    if (models || playlistGroups || playlistRules) statements.push(this._kvStatement('settings', settings));
     if (ignoredTracks) {
       statements.push({ sql: 'DELETE FROM ignored_tracks', params: [] });
       // 合并多行以适应宿主的单次事务语句数量限制。
@@ -779,9 +786,12 @@ class PluginDatabase {
     await this._execTxChunked(stmts);
   }
 
-  async getRecentFeedback(limit = 500) {
+  async getRecentFeedback(limit = 5000) {
     await this._ensureOpen();
-    const res = await this.db.all('SELECT * FROM user_feedback ORDER BY id DESC', [], { limit });
+    const res = await this.db.all(
+      "SELECT * FROM user_feedback WHERE id IN (SELECT MAX(id) FROM user_feedback WHERE source = 'manual' GROUP BY track_key) ORDER BY id DESC",
+      [], { limit }
+    );
     if (!res?.ok) return [];
     return res.rows.map((r) => ({
       id: r.id,
@@ -1936,6 +1946,7 @@ class LocalPlaylistModel {
    * @param {Array} profiles - 启用的歌单画像
    */
   fit(trainingItems, profiles) {
+    this.corrections = new Map();
     this.profiles = (profiles || []).filter((p) => p.enabled !== false);
     this.profileById = new Map(this.profiles.map((p) => [String(p.listId), p]));
     this.samples = [];
@@ -1964,7 +1975,9 @@ class LocalPlaylistModel {
       const { vec, norm } = this._toTfIdfVector(item.feature.tokens);
       const validIds = (item.listIds || []).map(String).filter((id) => this.profileById.has(id));
       if (validIds.length === 0) continue;
+      if (item.manual) this.corrections.set(item.feature.trackKey, validIds);
       this.samples.push({
+        manual: !!item.manual,
         feature: item.feature,
         listIds: validIds,
         vec,
@@ -2107,7 +2120,7 @@ class LocalPlaylistModel {
 
       if (sim > 0.05) {
         scored.push({
-          sim,
+          sim: sample.manual ? Math.min(1, sim * 1.3) : sim,
           sample,
           playlistNames: sample.listIds.map((id) => this.profileById.get(id)?.name || id),
         });
@@ -2277,7 +2290,7 @@ class LocalPlaylistModel {
     }
 
     // 按普通维度分别挑选推荐歌单（保证每个缺失维度都有保底候选）
-    const normalProfiles = this.profiles.filter((p) => !p.isExclusive);
+    const normalProfiles = this.profiles.filter((p) => !p.isExclusive && !keywordBoosts.get(String(p.listId))?.excluded);
     const dimGroups = new Map();
     for (const p of normalProfiles) {
       const dim = p.dimensionGroup || 'scene';
@@ -2370,12 +2383,14 @@ function buildTrainingDataset(likedTracks, aiPlaylists, featureMap, feedbackEntr
     }
   }
 
-  // 合并用户最近的手动纠偏反馈
+  // 最新一次手动选择优先，防止将旧建议反复作为人工样本。
+  const corrected = new Set();
   for (const fb of feedbackEntries || []) {
-    if (!fb.assignedPlaylists?.length) continue;
-    const set = trackToPlaylists.get(fb.trackKey) || new Set();
-    for (const pid of fb.assignedPlaylists) set.add(String(pid));
-    trackToPlaylists.set(fb.trackKey, set);
+    if (fb.source !== 'manual' || !fb.assignedPlaylists?.length || corrected.has(fb.trackKey)) continue;
+    const ids = fb.assignedPlaylists.map(String).filter((id) => aiPlaylists.some((p) => String(p.listId) === id));
+    if (!ids.length) continue;
+    corrected.add(fb.trackKey);
+    trackToPlaylists.set(fb.trackKey, new Set(ids));
   }
 
   const dataset = [];
@@ -2384,6 +2399,7 @@ function buildTrainingDataset(likedTracks, aiPlaylists, featureMap, feedbackEntr
     if (!feat) continue;
     dataset.push({
       feature: feat,
+      manual: corrected.has(trackKey),
       listIds: [...listIdSet],
     });
   }
@@ -2423,6 +2439,8 @@ function buildClassificationMessages({
     playlistLines.push(`### ${dimLabel}${dim === 'exclusive' ? '（互斥独占：命中后不得再选其他任何歌单）' : '（普通维度：同维度可多选；非独占歌曲应覆盖每个普通维度）'}`);
     for (const p of list) {
       const meta = [];
+      if (p.keywords?.length) meta.push('优先关键词：' + p.keywords.join('、'));
+      if (p.excludeKeywords?.length) meta.push('排除词：' + p.excludeKeywords.join('、'));
       if (p.lastCount) meta.push(`现有 ${p.lastCount} 首`);
       if (p.avgBpm) meta.push(`平均 BPM ${p.avgBpm}`);
       const samples = Array.isArray(p.sampleTracks) && p.sampleTracks.length
@@ -2476,6 +2494,7 @@ function buildClassificationMessages({
         name: nb.sample.feature.name,
         bpm: nb.sample.feature.bpm > 0 ? Math.round(nb.sample.feature.bpm) : null,
         playlists: nb.playlistNames,
+        manuallyConfirmed: !!nb.sample.manual,
       })),
     };
   });
@@ -2827,8 +2846,21 @@ __exports.LlmClient = LlmClient;
 });
 
 __define("./classifier/index.js", (__require, __exports) => {
-const { enforcePlaylistConstraints } = __require("./classifier/rules.js");
+const { enforcePlaylistConstraints, evaluateKeywordRules } = __require("./classifier/rules.js");
 const { LlmClient } = __require("./classifier/llmClient.js");
+
+// 先排除禁选项，再用人工选择替换对应维度。只有缺失的维度交给模型补齐。
+function constrain(item, candidates, profiles, manual = []) {
+  const { keywordBoosts, matchedExclusive } = evaluateKeywordRules(item.feature, profiles);
+  const eligible = profiles.filter((p) => !keywordBoosts.get(String(p.listId))?.excluded);
+  if (matchedExclusive.length) return enforcePlaylistConstraints([matchedExclusive[0].listId], eligible);
+  const preferred = eligible.filter((p) => manual.includes(String(p.listId)) &&
+    (p.isExclusive || !item.missingDimensions || item.missingDimensions.includes(p.dimensionGroup || 'scene')));
+  const fixed = new Set(preferred.map((p) => p.dimensionGroup || 'scene'));
+  const remaining = preferred.length ? eligible.filter((p) => !p.isExclusive && !fixed.has(p.dimensionGroup || 'scene')) : eligible;
+  const added = enforcePlaylistConstraints(candidates, remaining, item.missingDimensions);
+  return enforcePlaylistConstraints([...preferred.map((p) => p.listId), ...added.listIds], eligible, item.missingDimensions);
+}
 
 /**
  * 双模式分类调度器：
@@ -2862,16 +2894,20 @@ class ClassificationOrchestrator {
         missingDimensions: entry.missingDimensions,
         fewShotPerTrack: settings.fewShotPerTrack ?? 4,
       });
+      const learned = this.localModel.corrections?.get(entry.track.trackKey) || [];
+      const manual = constrain(entry, [], enabledProfiles, learned);
+      const remembered = learned.length && manual.valid && localPred.source !== 'local-rule';
+      const checked = constrain(entry, localPred.listIds, enabledProfiles, learned);
       return {
         ...entry,
         trackKey: entry.track.trackKey,
         fewShotNeighbors: localPred.fewShotNeighbors,
         localPrediction: localPred,
-        selectedListIds: [...localPred.listIds],
+        selectedListIds: checked.listIds,
         confidence: localPred.confidence,
-        source: localPred.source,
-        reasons: [...localPred.reasons],
-        needsReview: localPred.needsReview,
+        source: remembered ? 'manual-memory' : localPred.source,
+        reasons: remembered ? ['沿用上次手动确认的分类'] : [...localPred.reasons],
+        needsReview: remembered ? false : localPred.needsReview || !checked.valid,
         skipped: false,
         ignorePermanent: false,
       };
@@ -2891,7 +2927,7 @@ class ClassificationOrchestrator {
     }
 
     // 决定哪些条目发给大模型（强规则命中的独占曲目可直接确定，其余全部交由大模型）
-    const toLlm = predictions.filter((p) => p.localPrediction.source !== 'local-rule');
+    const toLlm = predictions.filter((p) => !['local-rule', 'manual-memory'].includes(p.source));
 
     let llmUsedCount = 0;
     const totalBatches = Math.ceil(toLlm.length / batchSize);
@@ -2911,8 +2947,7 @@ class ClassificationOrchestrator {
           if (!hit || hit.playlists.length === 0) continue;
 
           // 如果原曲已有部分歌单且不是独占结果，合并已有 + 新增，并校验维度与独占互斥
-          const mergedRaw = [...hit.playlists];
-          const checked = enforcePlaylistConstraints(mergedRaw, enabledProfiles, item.missingDimensions);
+          const checked = constrain(item, hit.playlists, enabledProfiles, this.localModel.corrections?.get(item.trackKey));
           if (checked.listIds.length > 0) {
             item.selectedListIds = checked.listIds;
             item.confidence = hit.confidence;
@@ -2956,8 +2991,9 @@ class ClassificationOrchestrator {
     for (const item of items) {
       const hit = byId.get(item.trackKey);
       if (!hit || hit.playlists.length === 0) continue;
-      const checked = enforcePlaylistConstraints(hit.playlists, enabledProfiles, item.missingDimensions);
+      const checked = constrain(item, hit.playlists, enabledProfiles);
       if (checked.listIds.length > 0) {
+        item.manuallyEdited = false;
         item.selectedListIds = checked.listIds;
         item.selectedPlaylistNames = checked.listIds.map((id) => profileById.get(id)?.name || id);
         item.confidence = hit.confidence;
@@ -3740,6 +3776,12 @@ function configDiff(local, remote, catalog) {
   for (const id of Object.keys({ ...local.playlistGroups, ...remote.playlistGroups })) {
     compare('playlistGroups', names.get(id) || '歌单 ' + id, group(local, id), group(remote, id));
   }
+  for (const id of Object.keys({ ...local.playlistRules, ...remote.playlistRules })) {
+    for (const [key, label] of Object.entries({ description: '说明', keywords: '关键词', excludeKeywords: '排除词' })) {
+      compare('playlistRules', (names.get(id) || '歌单 ' + id) + ' · ' + label,
+        local.playlistRules?.[id]?.[key], remote.playlistRules?.[id]?.[key]);
+    }
+  }
   if (remote.ignoredTracks) {
     const localKeys = new Set(local.ignoredTracks.map((t) => t.trackKey));
     const remoteKeys = new Set(remote.ignoredTracks.map((t) => t.trackKey));
@@ -3764,7 +3806,7 @@ const { configDiff } = __require("./sync/configDiff.js");
 
 const CONNECTION_KEY = 'webdav_connection_v1';
 const STATUS_KEY = 'webdav_status_v1';
-const SECTIONS = ['models', 'playlistGroups', 'ignoredTracks'];
+const SECTIONS = ['models', 'playlistGroups', 'playlistRules', 'ignoredTracks'];
 
 function check(ok) {
   if (!ok) throw new SyncError('配置内容不完整或格式不受支持，已停止同步');
@@ -3813,6 +3855,16 @@ function sections(data) {
     }
     result.playlistGroups = { ...groups };
   }
+  if (Object.hasOwn(data, 'playlistRules')) {
+    const rules = data.playlistRules;
+    check(rules && typeof rules === 'object' && !Array.isArray(rules));
+    result.playlistRules = {};
+    for (const [id, rule] of Object.entries(rules)) {
+      check(/^[a-zA-Z0-9][\w-]{0,127}$/.test(id) && rule && typeof rule === 'object');
+      result.playlistRules[id] = Object.fromEntries(['description', 'keywords', 'excludeKeywords']
+        .filter((key) => Object.hasOwn(rule, key)).map((key) => [key, string(rule[key], 500)]));
+    }
+  }
   if (Object.hasOwn(data, 'ignoredTracks')) {
     check(Array.isArray(data.ignoredTracks) && data.ignoredTracks.length <= 2000);
     const keys = new Set();
@@ -3830,18 +3882,19 @@ function sections(data) {
 }
 
 async function readLocal(db) {
-  const { classifierMode, activeLlmProfileId, playlistGroups } = await db.getSettings(true);
+  const { classifierMode, activeLlmProfileId, playlistGroups, playlistRules = {} } = await db.getSettings(true);
   const profiles = await db.getLlmProfiles(true);
   const ignoredTracks = await db.getIgnoredTracks(true);
-  return { models: { classifierMode, activeLlmProfileId, profiles }, playlistGroups, ignoredTracks };
+  return { models: { classifierMode, activeLlmProfileId, profiles }, playlistGroups, playlistRules, ignoredTracks };
 }
 
 function summary(config) {
-  const { models, playlistGroups, ignoredTracks } = config;
+  const { models, playlistGroups, playlistRules, ignoredTracks } = config;
   return {
     models: models?.profiles.length > 100 ? '超过 100 个'
       : models ? models.profiles.length + ' 个 · ' + (models.classifierMode === 'cloud' ? '大模型' : '本地') : null,
     playlistGroups: playlistGroups ? Object.keys(playlistGroups).length + ' 张' : null,
+    playlistRules: playlistRules ? Object.keys(playlistRules).length + ' 张' : null,
     ignoredTracks: ignoredTracks?.length > 2000 ? '超过 2000 首' : ignoredTracks ? ignoredTracks.length + ' 首' : null,
   };
 }
@@ -3966,6 +4019,9 @@ class ConfigSync {
         (Object.keys(source.playlistGroups).length > 0 || !Object.keys(target.playlistGroups || {}).length),
       ignoredTracks: false,
     };
+    if (Object.keys(local.playlistRules).length || remote.playlistRules) {
+      defaults.playlistRules = !!Object.keys(source.playlistRules || {}).length;
+    }
     return {
       upload, creating: !prior, updatedAt: selectedVersion?.updatedAt, local: summary(local), remote: summary(remote),
       version, revision: seen, conflict: !!state.revision && state.revision !== seen,
@@ -4122,7 +4178,8 @@ class AiPlaylistSyncService {
     const profiles = await this.db.syncPlaylistProfilesFromRemote(
       aiLoaded,
       settings.defaultPinCountForEra ?? 3,
-      settings.playlistGroups
+      settings.playlistGroups,
+      settings.playlistRules
     );
     const ignoredTracks = await this.db.getIgnoredTracks();
     const lastLikedCount = await this.db.getLastLikedCount();
@@ -4178,7 +4235,7 @@ class AiPlaylistSyncService {
     }
 
     // 训练本地模型（供本地分类与大模型 Few-shot 检索）
-    const feedback = await this.db.getRecentFeedback(500);
+    const feedback = await this.db.getRecentFeedback();
     const trainingDataset = buildTrainingDataset(likedData.tracks, aiLoaded, featureMap, feedback);
     this.localModel.fit(trainingDataset, profiles);
 
@@ -4245,6 +4302,7 @@ class AiPlaylistSyncService {
       scannedAt: Date.now(),
       userId,
       playlistGroups: { ...settings.playlistGroups },
+      ruleVersion: JSON.stringify(settings.playlistRules || {}),
       liked: { ...liked, listVer: likedData.listVer, tracks: likedData.tracks },
       aiPlaylists: aiLoaded,
       otherOwned,
@@ -4326,14 +4384,14 @@ class AiPlaylistSyncService {
       if (item.skipped) continue;
       if (!item.selectedListIds?.length) continue;
 
-      feedbackEntries.push({
+      if (item.manuallyEdited) feedbackEntries.push({
         trackKey: item.track.trackKey,
         hash: item.track.hash,
         mixId: item.track.mixId,
         name: item.track.name,
         singers: item.track.singers,
         assignedPlaylists: item.selectedListIds,
-        source: item.source || 'manual',
+        source: 'manual',
       });
 
       for (const listId of item.selectedListIds) {
@@ -4372,6 +4430,9 @@ class AiPlaylistSyncService {
 
   checkPreviewGroups(settings) {
     const snap = this.lastSnapshot;
+    if (snap.ruleVersion && snap.ruleVersion !== JSON.stringify(settings.playlistRules || {})) {
+      throw new Error('歌单规则已更改，请重新扫描并核对预览');
+    }
     if (snap.profiles.some((p) => snap.playlistGroups?.[p.listId] !== settings.playlistGroups?.[p.listId])) {
       throw new Error('歌单分组已更改，请重新点击「一键整理歌单」并确认最新预览');
     }
@@ -4565,6 +4626,8 @@ function formatTime(ts) {
 }
 
 function sourceBadgeLabel(source) {
+  if (source === 'manual-memory') return '历史偏好';
+  if (source === 'manual') return '手动调整';
   if (source === 'cloud-llm') return '云端 AI';
   if (source === 'local-llm') return '本机 AI';
   if (source === 'local-rule') return '规则';
@@ -4667,6 +4730,9 @@ function createMainPage(ctx, service, { openSettings }) {
           cur.add(id);
         }
         item.selectedListIds = [...cur];
+        item.manuallyEdited = true;
+        item.source = 'manual';
+        item.reasons = ['确认整理后会记住本次选择'];
         item.skipped = false;
         item.ignorePermanent = false;
       };
@@ -5177,6 +5243,7 @@ const { SyncError } = __require("./sync/webdav.js");
 const SECTIONS = [
   ['models', '分类引擎与模型方案'],
   ['playlistGroups', '手动歌单分组'],
+  ['playlistRules', '自定义歌单规则'],
   ['ignoredTracks', '忽略清单'],
 ];
 
@@ -5255,7 +5322,7 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
   const prepare = (direction, version = null) => run('正在读取配置…', async () => {
     if (hasChanges.value) throw new SyncError('请先保存本机设置再同步');
     const plan = await sync.preview(direction, { ...connection }, phrase.value, version);
-    Object.assign(selection, plan.defaults);
+    for (const [key] of SECTIONS) selection[key] = !!plan.defaults[key];
     preview.value = plan;
   });
   const confirm = () => run('同步中…', async () => {
@@ -5322,7 +5389,7 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
       h('input', {
         type: 'checkbox', checked: !!meta.value.auto, disabled: !meta.value.scope?.length,
         onChange: (e) => run('更新中…', async () => { await sync.setAuto(e.target.checked); await refresh(); }),
-      }), '保存设置时自动上传上次选中的模型和分组',
+      }), '保存设置时自动上传上次选中的模型、分组和规则',
     ]) : null,
     !locked.value && !saved.value ? h('label', { class: 'aips-cloud-option' }, [
       h('input', { type: 'checkbox', checked: remember.value, onChange: (e) => { remember.value = e.target.checked; } }),
@@ -5364,7 +5431,7 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
         h('div', { class: 'aips-cloud-row aips-list-head' }, [
           h('span', null, '同步内容'), h('span', null, '本机'), h('span', null, '云端'),
         ]),
-        ...SECTIONS.map(([key, label]) => h('label', { class: 'aips-cloud-row', key }, [
+        ...SECTIONS.filter(([key]) => key in plan.defaults).map(([key, label]) => h('label', { class: 'aips-cloud-row', key }, [
           h('span', { class: 'aips-cloud-option' }, [
             h('input', {
               type: 'checkbox', 'aria-label': label, checked: selection[key], disabled: !upload && remote[key] === null,
@@ -5478,6 +5545,7 @@ function createSettingsPanel(ctx, service) {
       const tab = ref('groups');
       const settings = reactive({ ...DEFAULT_SETTINGS, playlistGroups: {} });
       const playlists = ref([]);
+      const editingRule = ref(null);
       const fetchingPlaylists = ref(false);
       const ignoredTracks = ref([]);
       const ignoredQuery = ref('');
@@ -5488,6 +5556,7 @@ function createSettingsPanel(ctx, service) {
       const options = () => ({
         classifierMode: settings.classifierMode,
         playlistGroups: { ...settings.playlistGroups },
+        playlistRules: JSON.parse(JSON.stringify(settings.playlistRules)),
         activeLlmProfileId: settings.activeLlmProfileId,
       });
       const hasChanges = computed(() =>
@@ -5530,7 +5599,7 @@ function createSettingsPanel(ctx, service) {
         loadError.value = '';
         try {
           const s = await service.db.getSettings();
-          Object.assign(settings, s, { playlistGroups: { ...s.playlistGroups } });
+          Object.assign(settings, s, { playlistGroups: { ...s.playlistGroups }, playlistRules: { ...s.playlistRules } });
           if (settings.classifierMode !== 'local') settings.classifierMode = 'cloud';
           profiles.value = await service.db.getLlmProfiles();
           if (!profiles.value.length) profiles.value = [{ ...DEFAULT_LLM_PROFILE }];
@@ -5657,6 +5726,32 @@ function createSettingsPanel(ctx, service) {
         }
       };
 
+      const renderRule = (p) => {
+        const id = p.listId;
+        const rule = settings.playlistRules[id] || {};
+        const field = (key, label, placeholder) => h('label', { class: 'aips-field' }, [
+          label, h(key === 'description' ? 'textarea' : 'input', {
+            class: 'aips-input', 'aria-label': p.name + '的' + label, placeholder, maxlength: 500,
+            rows: 2, value: rule[key] || '',
+            onInput: (e) => {
+              const next = { ...settings.playlistRules[id], [key]: e.target.value };
+              if (Object.values(next).every((s) => !s.trim())) delete settings.playlistRules[id];
+              else settings.playlistRules[id] = next;
+            },
+          }),
+        ]);
+        return h('div', { class: 'aips-rule-fields' }, [
+          field('description', '分类说明', '例如，只收录最终幻想 14 原声及衍生改编'),
+          h('div', { class: 'aips-connection-fields' }, [
+            field('keywords', '优先关键词', 'FF14，Final Fantasy XIV'),
+            field('excludeKeywords', '排除词', '多个词用逗号分隔'),
+          ]),
+          hint('说明会发送给你选择的大模型，请勿填写密钥。关键词用于本地和大模型分类，排除词优先。'),
+          rule.description || rule.keywords || rule.excludeKeywords
+            ? button('清空规则', () => { delete settings.playlistRules[id]; }) : null,
+        ]);
+      };
+
       const renderGroups = () => {
         const count = playlists.value.length;
         const manual = playlists.value.filter((p) => settings.playlistGroups[p.listId]).length;
@@ -5669,7 +5764,7 @@ function createSettingsPanel(ctx, service) {
           ]),
           count ? h('div', { class: 'aips-settings-list' }, [
             h('div', { class: 'aips-playlist-row aips-list-head' }, [
-              h('span', null, '歌单'), h('span', null, '上次分组'), h('span', null, '分组方式'),
+              h('span', null, '歌单'), h('span', null, '上次分组'), h('span', null, '分组方式'), h('span', null, '规则'),
             ]),
             ...playlists.value.map((p) => {
               const manualGroup = settings.playlistGroups[p.listId];
@@ -5694,6 +5789,12 @@ function createSettingsPanel(ctx, service) {
                   h('option', { value: 'auto' }, '自动识别'),
                   ...Object.entries(PLAYLIST_GROUPS).map(([id, label]) => h('option', { value: id }, label)),
                 ]),
+                h('button', {
+                  type: 'button', class: ['aips-chip', settings.playlistRules[p.listId] ? 'is-active' : ''],
+                  'aria-label': p.name + '的分类规则', 'aria-expanded': editingRule.value === p.listId,
+                  onClick: () => { editingRule.value = editingRule.value === p.listId ? null : p.listId; },
+                }, editingRule.value === p.listId ? '收起' : settings.playlistRules[p.listId] ? '已设' : '设置'),
+                editingRule.value === p.listId ? renderRule(p) : null,
               ]);
             }),
           ]) : h('div', { class: 'aips-settings-empty' }, [

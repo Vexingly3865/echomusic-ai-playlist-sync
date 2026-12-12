@@ -305,3 +305,19 @@ test('自动同步只覆盖确认过的范围，锁定或其他设备上传后�
   assert.ok(before === net.text);
   assert.ok((await a.sync.preview('download', conn, phrase)).conflict);
 });
+
+test('自定义规则可单独加密同步，手动纠正样本不上传', async (t) => {
+  const net = server();
+  const a = await device(t, net);
+  const b = await device(t, net);
+  const conn = login();
+  const phrase = randomUUID();
+  const playlistRules = { 4: { description: '指定专题', keywords: '示例', excludeKeywords: '翻唱' } };
+  await a.db.saveSettings({ playlistRules });
+  const up = await a.sync.preview('upload', conn, phrase);
+  await up.apply({ playlistRules: true }, phrase);
+  const down = await b.sync.preview('download', conn, phrase);
+  const result = await down.apply(down.defaults);
+  assert.deepEqual(result.playlistRules, playlistRules);
+  assert.deepEqual(Object.keys((await decryptConfig(net.text, phrase, 'settings')).config), ['playlistRules']);
+});

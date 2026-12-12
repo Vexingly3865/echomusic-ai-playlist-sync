@@ -4,7 +4,7 @@ import { configDiff } from './configDiff.js';
 
 const CONNECTION_KEY = 'webdav_connection_v1';
 const STATUS_KEY = 'webdav_status_v1';
-const SECTIONS = ['models', 'playlistGroups', 'ignoredTracks'];
+const SECTIONS = ['models', 'playlistGroups', 'playlistRules', 'ignoredTracks'];
 
 function check(ok) {
   if (!ok) throw new SyncError('配置内容不完整或格式不受支持，已停止同步');
@@ -53,6 +53,16 @@ function sections(data) {
     }
     result.playlistGroups = { ...groups };
   }
+  if (Object.hasOwn(data, 'playlistRules')) {
+    const rules = data.playlistRules;
+    check(rules && typeof rules === 'object' && !Array.isArray(rules));
+    result.playlistRules = {};
+    for (const [id, rule] of Object.entries(rules)) {
+      check(/^[a-zA-Z0-9][\w-]{0,127}$/.test(id) && rule && typeof rule === 'object');
+      result.playlistRules[id] = Object.fromEntries(['description', 'keywords', 'excludeKeywords']
+        .filter((key) => Object.hasOwn(rule, key)).map((key) => [key, string(rule[key], 500)]));
+    }
+  }
   if (Object.hasOwn(data, 'ignoredTracks')) {
     check(Array.isArray(data.ignoredTracks) && data.ignoredTracks.length <= 2000);
     const keys = new Set();
@@ -70,18 +80,19 @@ function sections(data) {
 }
 
 async function readLocal(db) {
-  const { classifierMode, activeLlmProfileId, playlistGroups } = await db.getSettings(true);
+  const { classifierMode, activeLlmProfileId, playlistGroups, playlistRules = {} } = await db.getSettings(true);
   const profiles = await db.getLlmProfiles(true);
   const ignoredTracks = await db.getIgnoredTracks(true);
-  return { models: { classifierMode, activeLlmProfileId, profiles }, playlistGroups, ignoredTracks };
+  return { models: { classifierMode, activeLlmProfileId, profiles }, playlistGroups, playlistRules, ignoredTracks };
 }
 
 function summary(config) {
-  const { models, playlistGroups, ignoredTracks } = config;
+  const { models, playlistGroups, playlistRules, ignoredTracks } = config;
   return {
     models: models?.profiles.length > 100 ? '超过 100 个'
       : models ? models.profiles.length + ' 个 · ' + (models.classifierMode === 'cloud' ? '大模型' : '本地') : null,
     playlistGroups: playlistGroups ? Object.keys(playlistGroups).length + ' 张' : null,
+    playlistRules: playlistRules ? Object.keys(playlistRules).length + ' 张' : null,
     ignoredTracks: ignoredTracks?.length > 2000 ? '超过 2000 首' : ignoredTracks ? ignoredTracks.length + ' 首' : null,
   };
 }
@@ -206,6 +217,9 @@ export class ConfigSync {
         (Object.keys(source.playlistGroups).length > 0 || !Object.keys(target.playlistGroups || {}).length),
       ignoredTracks: false,
     };
+    if (Object.keys(local.playlistRules).length || remote.playlistRules) {
+      defaults.playlistRules = !!Object.keys(source.playlistRules || {}).length;
+    }
     return {
       upload, creating: !prior, updatedAt: selectedVersion?.updatedAt, local: summary(local), remote: summary(remote),
       version, revision: seen, conflict: !!state.revision && state.revision !== seen,

@@ -48,6 +48,7 @@ export class LocalPlaylistModel {
    * @param {Array} profiles - 启用的歌单画像
    */
   fit(trainingItems, profiles) {
+    this.corrections = new Map();
     this.profiles = (profiles || []).filter((p) => p.enabled !== false);
     this.profileById = new Map(this.profiles.map((p) => [String(p.listId), p]));
     this.samples = [];
@@ -76,7 +77,9 @@ export class LocalPlaylistModel {
       const { vec, norm } = this._toTfIdfVector(item.feature.tokens);
       const validIds = (item.listIds || []).map(String).filter((id) => this.profileById.has(id));
       if (validIds.length === 0) continue;
+      if (item.manual) this.corrections.set(item.feature.trackKey, validIds);
       this.samples.push({
+        manual: !!item.manual,
         feature: item.feature,
         listIds: validIds,
         vec,
@@ -219,7 +222,7 @@ export class LocalPlaylistModel {
 
       if (sim > 0.05) {
         scored.push({
-          sim,
+          sim: sample.manual ? Math.min(1, sim * 1.3) : sim,
           sample,
           playlistNames: sample.listIds.map((id) => this.profileById.get(id)?.name || id),
         });
@@ -389,7 +392,7 @@ export class LocalPlaylistModel {
     }
 
     // 按普通维度分别挑选推荐歌单（保证每个缺失维度都有保底候选）
-    const normalProfiles = this.profiles.filter((p) => !p.isExclusive);
+    const normalProfiles = this.profiles.filter((p) => !p.isExclusive && !keywordBoosts.get(String(p.listId))?.excluded);
     const dimGroups = new Map();
     for (const p of normalProfiles) {
       const dim = p.dimensionGroup || 'scene';
@@ -482,12 +485,14 @@ export function buildTrainingDataset(likedTracks, aiPlaylists, featureMap, feedb
     }
   }
 
-  // 合并用户最近的手动纠偏反馈
+  // 最新一次手动选择优先，防止将旧建议反复作为人工样本。
+  const corrected = new Set();
   for (const fb of feedbackEntries || []) {
-    if (!fb.assignedPlaylists?.length) continue;
-    const set = trackToPlaylists.get(fb.trackKey) || new Set();
-    for (const pid of fb.assignedPlaylists) set.add(String(pid));
-    trackToPlaylists.set(fb.trackKey, set);
+    if (fb.source !== 'manual' || !fb.assignedPlaylists?.length || corrected.has(fb.trackKey)) continue;
+    const ids = fb.assignedPlaylists.map(String).filter((id) => aiPlaylists.some((p) => String(p.listId) === id));
+    if (!ids.length) continue;
+    corrected.add(fb.trackKey);
+    trackToPlaylists.set(fb.trackKey, new Set(ids));
   }
 
   const dataset = [];
@@ -496,6 +501,7 @@ export function buildTrainingDataset(likedTracks, aiPlaylists, featureMap, feedb
     if (!feat) continue;
     dataset.push({
       feature: feat,
+      manual: corrected.has(trackKey),
       listIds: [...listIdSet],
     });
   }

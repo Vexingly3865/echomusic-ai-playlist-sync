@@ -17,6 +17,8 @@ function formatTime(ts) {
 }
 
 function sourceBadgeLabel(source) {
+  if (source === 'manual-memory') return '历史偏好';
+  if (source === 'manual') return '手动调整';
   if (source === 'cloud-llm') return '云端 AI';
   if (source === 'local-llm') return '本机 AI';
   if (source === 'local-rule') return '规则';
@@ -119,6 +121,9 @@ export function createMainPage(ctx, service, { openSettings }) {
           cur.add(id);
         }
         item.selectedListIds = [...cur];
+        item.manuallyEdited = true;
+        item.source = 'manual';
+        item.reasons = ['确认整理后会记住本次选择'];
         item.skipped = false;
         item.ignorePermanent = false;
       };

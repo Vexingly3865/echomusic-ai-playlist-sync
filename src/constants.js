@@ -4,6 +4,7 @@ export const DB_NAME = 'sync-db';
 export const DEFAULT_SETTINGS = {
   prefix: '【AI】',
   playlistGroups: {}, // 按歌单 ID 保存手动分组，未指定则自动识别
+  playlistRules: {},
   classifierMode: 'cloud', // 'cloud' | 'local'
   circuitBreakerDropRatio: 0.2,
   batchSizeAdd: 35,

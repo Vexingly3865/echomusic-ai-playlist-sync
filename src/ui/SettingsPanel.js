@@ -50,6 +50,7 @@ export function createSettingsPanel(ctx, service) {
       const tab = ref('groups');
       const settings = reactive({ ...DEFAULT_SETTINGS, playlistGroups: {} });
       const playlists = ref([]);
+      const editingRule = ref(null);
       const fetchingPlaylists = ref(false);
       const ignoredTracks = ref([]);
       const ignoredQuery = ref('');
@@ -60,6 +61,7 @@ export function createSettingsPanel(ctx, service) {
       const options = () => ({
         classifierMode: settings.classifierMode,
         playlistGroups: { ...settings.playlistGroups },
+        playlistRules: JSON.parse(JSON.stringify(settings.playlistRules)),
         activeLlmProfileId: settings.activeLlmProfileId,
       });
       const hasChanges = computed(() =>
@@ -102,7 +104,7 @@ export function createSettingsPanel(ctx, service) {
         loadError.value = '';
         try {
           const s = await service.db.getSettings();
-          Object.assign(settings, s, { playlistGroups: { ...s.playlistGroups } });
+          Object.assign(settings, s, { playlistGroups: { ...s.playlistGroups }, playlistRules: { ...s.playlistRules } });
           if (settings.classifierMode !== 'local') settings.classifierMode = 'cloud';
           profiles.value = await service.db.getLlmProfiles();
           if (!profiles.value.length) profiles.value = [{ ...DEFAULT_LLM_PROFILE }];
@@ -229,6 +231,32 @@ export function createSettingsPanel(ctx, service) {
         }
       };
 
+      const renderRule = (p) => {
+        const id = p.listId;
+        const rule = settings.playlistRules[id] || {};
+        const field = (key, label, placeholder) => h('label', { class: 'aips-field' }, [
+          label, h(key === 'description' ? 'textarea' : 'input', {
+            class: 'aips-input', 'aria-label': p.name + '的' + label, placeholder, maxlength: 500,
+            rows: 2, value: rule[key] || '',
+            onInput: (e) => {
+              const next = { ...settings.playlistRules[id], [key]: e.target.value };
+              if (Object.values(next).every((s) => !s.trim())) delete settings.playlistRules[id];
+              else settings.playlistRules[id] = next;
+            },
+          }),
+        ]);
+        return h('div', { class: 'aips-rule-fields' }, [
+          field('description', '分类说明', '例如，只收录最终幻想 14 原声及衍生改编'),
+          h('div', { class: 'aips-connection-fields' }, [
+            field('keywords', '优先关键词', 'FF14，Final Fantasy XIV'),
+            field('excludeKeywords', '排除词', '多个词用逗号分隔'),
+          ]),
+          hint('说明会发送给你选择的大模型，请勿填写密钥。关键词用于本地和大模型分类，排除词优先。'),
+          rule.description || rule.keywords || rule.excludeKeywords
+            ? button('清空规则', () => { delete settings.playlistRules[id]; }) : null,
+        ]);
+      };
+
       const renderGroups = () => {
         const count = playlists.value.length;
         const manual = playlists.value.filter((p) => settings.playlistGroups[p.listId]).length;
@@ -241,7 +269,7 @@ export function createSettingsPanel(ctx, service) {
           ]),
           count ? h('div', { class: 'aips-settings-list' }, [
             h('div', { class: 'aips-playlist-row aips-list-head' }, [
-              h('span', null, '歌单'), h('span', null, '上次分组'), h('span', null, '分组方式'),
+              h('span', null, '歌单'), h('span', null, '上次分组'), h('span', null, '分组方式'), h('span', null, '规则'),
             ]),
             ...playlists.value.map((p) => {
               const manualGroup = settings.playlistGroups[p.listId];
@@ -266,6 +294,12 @@ export function createSettingsPanel(ctx, service) {
                   h('option', { value: 'auto' }, '自动识别'),
                   ...Object.entries(PLAYLIST_GROUPS).map(([id, label]) => h('option', { value: id }, label)),
                 ]),
+                h('button', {
+                  type: 'button', class: ['aips-chip', settings.playlistRules[p.listId] ? 'is-active' : ''],
+                  'aria-label': p.name + '的分类规则', 'aria-expanded': editingRule.value === p.listId,
+                  onClick: () => { editingRule.value = editingRule.value === p.listId ? null : p.listId; },
+                }, editingRule.value === p.listId ? '收起' : settings.playlistRules[p.listId] ? '已设' : '设置'),
+                editingRule.value === p.listId ? renderRule(p) : null,
               ]);
             }),
           ]) : h('div', { class: 'aips-settings-empty' }, [

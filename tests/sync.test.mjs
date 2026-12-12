@@ -312,3 +312,18 @@ test('历史明细只读指定批次，分段读取不丢失、重复或混入�
   assert.equal(items[1000].track.name, '歌手 - 歌曲1001');
   assert.ok(items.every((x) => x.runId === 'large'));
 });
+
+test('歌单规则按 ID 保存，改名后继续应用，过期预览不能执行', async (t) => {
+  const { service, lists } = await fixture(t);
+  const rule = { description: '只收录指定专题', keywords: '曲目4，主题曲, 曲目4', excludeKeywords: '翻唱' };
+  await service.db.saveSettings({ classifierMode: 'local', playlistGroups: { 4: 'exclusive' }, playlistRules: { 4: rule } });
+  lists[4].name = '【AI】已改名';
+  const snap = await service.scanAndPreview();
+  const profile = snap.profiles.find((p) => p.listId === '4');
+  assert.deepEqual(profile.keywords, ['曲目4', '主题曲']);
+  assert.deepEqual(profile.excludeKeywords, ['翻唱']);
+  assert.equal(profile.description, rule.description);
+  assert.deepEqual(snap.predictions.find((p) => p.track.fileId === 4).selectedListIds, ['4']);
+  await service.db.saveSettings({ playlistRules: {} });
+  await assert.rejects(service.runConfirmedSync(), /歌单规则已更改/);
+});

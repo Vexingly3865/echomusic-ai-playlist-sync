@@ -35,6 +35,12 @@ export function configDiff(local, remote, catalog) {
   for (const id of Object.keys({ ...local.playlistGroups, ...remote.playlistGroups })) {
     compare('playlistGroups', names.get(id) || '歌单 ' + id, group(local, id), group(remote, id));
   }
+  for (const id of Object.keys({ ...local.playlistRules, ...remote.playlistRules })) {
+    for (const [key, label] of Object.entries({ description: '说明', keywords: '关键词', excludeKeywords: '排除词' })) {
+      compare('playlistRules', (names.get(id) || '歌单 ' + id) + ' · ' + label,
+        local.playlistRules?.[id]?.[key], remote.playlistRules?.[id]?.[key]);
+    }
+  }
   if (remote.ignoredTracks) {
     const localKeys = new Set(local.ignoredTracks.map((t) => t.trackKey));
     const remoteKeys = new Set(remote.ignoredTracks.map((t) => t.trackKey));

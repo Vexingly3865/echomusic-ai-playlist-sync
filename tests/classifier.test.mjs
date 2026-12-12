@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { extractTrackFeature } from '../src/classifier/features.js';
-import { LocalPlaylistModel } from '../src/classifier/localModel.js';
+import { LocalPlaylistModel, buildTrainingDataset } from '../src/classifier/localModel.js';
 import { enforcePlaylistConstraints } from '../src/classifier/rules.js';
 import { buildClassificationMessages, parseLlmClassificationJson } from '../src/classifier/promptBuilder.js';
 import { buildModelsUrl, LlmClient, parseModelsResponse } from '../src/classifier/llmClient.js';
@@ -198,4 +198,32 @@ test('chatCompletion 自动兼容 max_completion_tokens 与 temperature 参数�
   assert.equal('max_tokens' in seenPayloads[2], false);
   assert.equal(seenPayloads[2].max_completion_tokens, 2048);
   assert.equal('temperature' in seenPayloads[2], false);
+});
+
+test('手动纠正优先于普通推荐，排除词对本地、云端及重判均有效', async () => {
+  const entry = { ...mkFeat({ name: '乐队 - FF14 Remix' }), missingDimensions: ['scene'] };
+  const { track, feature } = entry;
+  const profiles = [PROFILES[0], PROFILES[1], { ...PROFILES[7], excludeKeywords: ['remix'] }];
+  const feedback = (id, source) => ({ trackKey: track.trackKey, assignedPlaylists: [id], source });
+  const dataset = buildTrainingDataset([track], profiles.map((p) => ({ ...p, tracks: [] })),
+    new Map([[track.trackKey, feature]]), [feedback('1', 'cloud-llm'), feedback('2', 'manual'), feedback('1', 'manual')]);
+  const local = new LocalPlaylistModel();
+  local.fit(dataset, profiles);
+  let calls = 0;
+  const engine = new ClassificationOrchestrator({}, local, { classifyBatch: async () => {
+    calls++;
+    return { results: [{ id: track.trackKey, playlists: ['8', '1'], confidence: 0.9 }] };
+  } });
+  const opts = { profiles, entries: [entry], llmProfile: { baseUrl: 'mock', model: 'mock' } };
+  const remembered = (await engine.classifyTracks(opts)).predictions[0];
+  assert.equal(remembered.source, 'manual-memory');
+  assert.deepEqual(remembered.selectedListIds, ['2']);
+  assert.equal(calls, 0);
+  await engine.reclassifySelectedWithLlm({ ...opts, items: [remembered] });
+  assert.deepEqual(remembered.selectedListIds, ['1']);
+  local.fit([], profiles);
+  const result = await engine.classifyTracks(opts);
+  assert.deepEqual(result.predictions[0].selectedListIds, ['1']);
+  local.fit([], [{ ...profiles[0], excludeKeywords: ['remix'] }]);
+  assert.deepEqual(local.predict(feature).listIds, []);
 });

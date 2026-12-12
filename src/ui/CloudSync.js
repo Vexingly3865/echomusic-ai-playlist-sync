@@ -4,6 +4,7 @@ import { SyncError } from '../sync/webdav.js';
 const SECTIONS = [
   ['models', '分类引擎与模型方案'],
   ['playlistGroups', '手动歌单分组'],
+  ['playlistRules', '自定义歌单规则'],
   ['ignoredTracks', '忽略清单'],
 ];
 
@@ -82,7 +83,7 @@ export function createCloudSync(ctx, service, { button, hint, icon, hasChanges, 
   const prepare = (direction, version = null) => run('正在读取配置…', async () => {
     if (hasChanges.value) throw new SyncError('请先保存本机设置再同步');
     const plan = await sync.preview(direction, { ...connection }, phrase.value, version);
-    Object.assign(selection, plan.defaults);
+    for (const [key] of SECTIONS) selection[key] = !!plan.defaults[key];
     preview.value = plan;
   });
   const confirm = () => run('同步中…', async () => {
@@ -149,7 +150,7 @@ export function createCloudSync(ctx, service, { button, hint, icon, hasChanges, 
       h('input', {
         type: 'checkbox', checked: !!meta.value.auto, disabled: !meta.value.scope?.length,
         onChange: (e) => run('更新中…', async () => { await sync.setAuto(e.target.checked); await refresh(); }),
-      }), '保存设置时自动上传上次选中的模型和分组',
+      }), '保存设置时自动上传上次选中的模型、分组和规则',
     ]) : null,
     !locked.value && !saved.value ? h('label', { class: 'aips-cloud-option' }, [
       h('input', { type: 'checkbox', checked: remember.value, onChange: (e) => { remember.value = e.target.checked; } }),
@@ -191,7 +192,7 @@ export function createCloudSync(ctx, service, { button, hint, icon, hasChanges, 
         h('div', { class: 'aips-cloud-row aips-list-head' }, [
           h('span', null, '同步内容'), h('span', null, '本机'), h('span', null, '云端'),
         ]),
-        ...SECTIONS.map(([key, label]) => h('label', { class: 'aips-cloud-row', key }, [
+        ...SECTIONS.filter(([key]) => key in plan.defaults).map(([key, label]) => h('label', { class: 'aips-cloud-row', key }, [
           h('span', { class: 'aips-cloud-option' }, [
             h('input', {
               type: 'checkbox', 'aria-label': label, checked: selection[key], disabled: !upload && remote[key] === null,

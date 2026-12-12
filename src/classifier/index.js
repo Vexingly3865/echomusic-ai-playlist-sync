@@ -1,5 +1,18 @@
-import { enforcePlaylistConstraints } from './rules.js';
+import { enforcePlaylistConstraints, evaluateKeywordRules } from './rules.js';
 import { LlmClient } from './llmClient.js';
+
+// 先排除禁选项，再用人工选择替换对应维度。只有缺失的维度交给模型补齐。
+function constrain(item, candidates, profiles, manual = []) {
+  const { keywordBoosts, matchedExclusive } = evaluateKeywordRules(item.feature, profiles);
+  const eligible = profiles.filter((p) => !keywordBoosts.get(String(p.listId))?.excluded);
+  if (matchedExclusive.length) return enforcePlaylistConstraints([matchedExclusive[0].listId], eligible);
+  const preferred = eligible.filter((p) => manual.includes(String(p.listId)) &&
+    (p.isExclusive || !item.missingDimensions || item.missingDimensions.includes(p.dimensionGroup || 'scene')));
+  const fixed = new Set(preferred.map((p) => p.dimensionGroup || 'scene'));
+  const remaining = preferred.length ? eligible.filter((p) => !p.isExclusive && !fixed.has(p.dimensionGroup || 'scene')) : eligible;
+  const added = enforcePlaylistConstraints(candidates, remaining, item.missingDimensions);
+  return enforcePlaylistConstraints([...preferred.map((p) => p.listId), ...added.listIds], eligible, item.missingDimensions);
+}
 
 /**
  * 双模式分类调度器：
@@ -33,16 +46,20 @@ export class ClassificationOrchestrator {
         missingDimensions: entry.missingDimensions,
         fewShotPerTrack: settings.fewShotPerTrack ?? 4,
       });
+      const learned = this.localModel.corrections?.get(entry.track.trackKey) || [];
+      const manual = constrain(entry, [], enabledProfiles, learned);
+      const remembered = learned.length && manual.valid && localPred.source !== 'local-rule';
+      const checked = constrain(entry, localPred.listIds, enabledProfiles, learned);
       return {
         ...entry,
         trackKey: entry.track.trackKey,
         fewShotNeighbors: localPred.fewShotNeighbors,
         localPrediction: localPred,
-        selectedListIds: [...localPred.listIds],
+        selectedListIds: checked.listIds,
         confidence: localPred.confidence,
-        source: localPred.source,
-        reasons: [...localPred.reasons],
-        needsReview: localPred.needsReview,
+        source: remembered ? 'manual-memory' : localPred.source,
+        reasons: remembered ? ['沿用上次手动确认的分类'] : [...localPred.reasons],
+        needsReview: remembered ? false : localPred.needsReview || !checked.valid,
         skipped: false,
         ignorePermanent: false,
       };
@@ -62,7 +79,7 @@ export class ClassificationOrchestrator {
     }
 
     // 决定哪些条目发给大模型（强规则命中的独占曲目可直接确定，其余全部交由大模型）
-    const toLlm = predictions.filter((p) => p.localPrediction.source !== 'local-rule');
+    const toLlm = predictions.filter((p) => !['local-rule', 'manual-memory'].includes(p.source));
 
     let llmUsedCount = 0;
     const totalBatches = Math.ceil(toLlm.length / batchSize);
@@ -82,8 +99,7 @@ export class ClassificationOrchestrator {
           if (!hit || hit.playlists.length === 0) continue;
 
           // 如果原曲已有部分歌单且不是独占结果，合并已有 + 新增，并校验维度与独占互斥
-          const mergedRaw = [...hit.playlists];
-          const checked = enforcePlaylistConstraints(mergedRaw, enabledProfiles, item.missingDimensions);
+          const checked = constrain(item, hit.playlists, enabledProfiles, this.localModel.corrections?.get(item.trackKey));
           if (checked.listIds.length > 0) {
             item.selectedListIds = checked.listIds;
             item.confidence = hit.confidence;
@@ -127,8 +143,9 @@ export class ClassificationOrchestrator {
     for (const item of items) {
       const hit = byId.get(item.trackKey);
       if (!hit || hit.playlists.length === 0) continue;
-      const checked = enforcePlaylistConstraints(hit.playlists, enabledProfiles, item.missingDimensions);
+      const checked = constrain(item, hit.playlists, enabledProfiles);
       if (checked.listIds.length > 0) {
+        item.manuallyEdited = false;
         item.selectedListIds = checked.listIds;
         item.selectedPlaylistNames = checked.listIds.map((id) => profileById.get(id)?.name || id);
         item.confidence = hit.confidence;

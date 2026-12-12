@@ -1,5 +1,9 @@
 import { DB_NAME, DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, KNOWN_PLAYLIST_PRESETS, PLAYLIST_GROUPS } from '../constants.js';
 
+function ruleTerms(value) {
+  return [...new Set(String(value || '').split(/[,，、;；\n]/).map((s) => s.trim()).filter(Boolean))];
+}
+
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS kv_store (
   key TEXT PRIMARY KEY,
@@ -292,7 +296,7 @@ export class PluginDatabase {
    * - 若某歌单曲目数 >= 3 且与其他所有【AI】歌单的重合率 < 5%（例如独立专题歌单），自动识别为独占歌单；
    * - 若年代歌单尚未锁定置顶曲目，自动记录当前前 N 首（默认 3 首）为置顶代表曲。
    */
-  async syncPlaylistProfilesFromRemote(remotePlaylists, defaultEraPinCount = 3, playlistGroups = {}) {
+  async syncPlaylistProfilesFromRemote(remotePlaylists, defaultEraPinCount = 3, playlistGroups = {}, rules = {}) {
     const existingList = await this.getPlaylistProfiles();
     const byId = new Map(existingList.map((p) => [String(p.listId), p]));
 
@@ -341,6 +345,7 @@ export class PluginDatabase {
             : 'scene';
 
       const manualGroup = playlistGroups?.[id];
+      const rule = rules[id] || {};
       const group = Object.hasOwn(PLAYLIST_GROUPS, manualGroup) ? manualGroup : inferredGroup;
       let pinnedTracks = group === 'era' ? old?.pinnedTracks || [] : [];
       const targetPinCount = group === 'era' ? (preset?.pinCount || defaultEraPinCount) : 0;
@@ -363,9 +368,9 @@ export class PluginDatabase {
         dimensionGroup: group,
         isExclusive: group === 'exclusive',
         enabled: true,
-        description: '',
-        keywords: [],
-        excludeKeywords: [],
+        description: rule.description?.trim() || '',
+        keywords: ruleTerms(rule.keywords),
+        excludeKeywords: ruleTerms(rule.excludeKeywords),
         pinnedTracks,
         lastCount: tracks.length,
         avgBpm,
@@ -585,7 +590,7 @@ export class PluginDatabase {
   }
 
   // 仅替换明确选择的配置项。清空和重建必须在同一事务内，避免中途失败丢失密钥。
-  async restoreConfig({ models, playlistGroups, ignoredTracks }) {
+  async restoreConfig({ models, playlistGroups, playlistRules, ignoredTracks }) {
     const settings = await this.getSettings(true);
     const statements = [];
     if (models) {
@@ -598,7 +603,8 @@ export class PluginDatabase {
       );
     }
     if (playlistGroups) settings.playlistGroups = playlistGroups;
-    if (models || playlistGroups) statements.push(this._kvStatement('settings', settings));
+    if (playlistRules) settings.playlistRules = playlistRules;
+    if (models || playlistGroups || playlistRules) statements.push(this._kvStatement('settings', settings));
     if (ignoredTracks) {
       statements.push({ sql: 'DELETE FROM ignored_tracks', params: [] });
       // 合并多行以适应宿主的单次事务语句数量限制。
@@ -644,9 +650,12 @@ export class PluginDatabase {
     await this._execTxChunked(stmts);
   }
 
-  async getRecentFeedback(limit = 500) {
+  async getRecentFeedback(limit = 5000) {
     await this._ensureOpen();
-    const res = await this.db.all('SELECT * FROM user_feedback ORDER BY id DESC', [], { limit });
+    const res = await this.db.all(
+      "SELECT * FROM user_feedback WHERE id IN (SELECT MAX(id) FROM user_feedback WHERE source = 'manual' GROUP BY track_key) ORDER BY id DESC",
+      [], { limit }
+    );
     if (!res?.ok) return [];
     return res.rows.map((r) => ({
       id: r.id,

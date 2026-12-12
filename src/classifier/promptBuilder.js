@@ -25,6 +25,8 @@ export function buildClassificationMessages({
     playlistLines.push(`### ${dimLabel}${dim === 'exclusive' ? '（互斥独占：命中后不得再选其他任何歌单）' : '（普通维度：同维度可多选；非独占歌曲应覆盖每个普通维度）'}`);
     for (const p of list) {
       const meta = [];
+      if (p.keywords?.length) meta.push('优先关键词：' + p.keywords.join('、'));
+      if (p.excludeKeywords?.length) meta.push('排除词：' + p.excludeKeywords.join('、'));
       if (p.lastCount) meta.push(`现有 ${p.lastCount} 首`);
       if (p.avgBpm) meta.push(`平均 BPM ${p.avgBpm}`);
       const samples = Array.isArray(p.sampleTracks) && p.sampleTracks.length
@@ -78,6 +80,7 @@ export function buildClassificationMessages({
         name: nb.sample.feature.name,
         bpm: nb.sample.feature.bpm > 0 ? Math.round(nb.sample.feature.bpm) : null,
         playlists: nb.playlistNames,
+        manuallyConfirmed: !!nb.sample.manual,
       })),
     };
   });
