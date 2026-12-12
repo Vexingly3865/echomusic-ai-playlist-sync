@@ -1,4 +1,5 @@
 import { DEFAULT_LLM_PROFILE } from './constants.js';
+import { ScanCache } from './storage/scanCache.js';
 import { PluginDatabase } from './storage/db.js';
 import { KugouClient } from './kugou/client.js';
 import { computeSyncDiff } from './kugou/diff.js';
@@ -66,14 +67,14 @@ export class AiPlaylistSyncService {
   }
 
   /**
-   * 完整只读扫描：
+   * 只读扫描，完整模式跳过歌单与大模型推荐缓存：
    * 1. 拉取用户歌单与全部『我喜欢』/『【AI】』歌单曲目（校验 list_ver 一致性）
    * 2. 合并/初始化本地歌单画像（维度分组、独占开关、语义描述、置顶代表曲）
    * 3. 提取曲目特征（可选增量补齐专辑简介缓存）并用已分类歌曲训练本地模型
    * 4. 计算多维度 + 独占互斥 + 永久忽略 Diff
    * 5. 按所选模式（cloud / local）运行分类推荐
    */
-  async scanAndPreview(onStatus = null, signal = null) {
+  async scanAndPreview(onStatus = null, signal = null, { full = false } = {}) {
     const settings = await this.db.getSettings();
     this.kugou.updateSettings(settings);
 
@@ -85,12 +86,13 @@ export class AiPlaylistSyncService {
     const { userId, liked, aiPlaylists, otherOwned } = await this.getPlaylistCatalog(settings.prefix, signal);
 
     report(`正在分页读取『我喜欢』(${liked.count} 首) 与 ${aiPlaylists.length} 张【AI】歌单...`);
-    const likedData = await this.kugou.readPlaylistTracks(liked.listId, liked.name, signal);
+    const cache = new ScanCache(this.db, userId, full);
+    const likedData = await cache.playlist(this.kugou, liked, signal);
     const aiLoaded = [];
     for (let i = 0; i < aiPlaylists.length; i++) {
       const p = aiPlaylists[i];
       report(`正在读取歌单 (${i + 1}/${aiPlaylists.length})：${p.name}...`);
-      const snap = await this.kugou.readPlaylistTracks(p.listId, p.name, signal);
+      const snap = await cache.playlist(this.kugou, p, signal);
       aiLoaded.push({
         ...p,
         listVer: snap.listVer,
@@ -119,60 +121,61 @@ export class AiPlaylistSyncService {
       settings,
     });
 
-    // 加载缓存特征与专辑简介
-    const cachedFeatures = await this.db.getAllTrackFeatures();
-    const albumCache = await this.db.getAlbumCacheMap();
+    let classifyResult = { predictions: [], warnings: [], llmUsedCount: 0, effectiveMode: settings.classifierMode };
+    const featureMap = new Map();
+    let trainingDataset = [];
+    if (diff.toClassify.length) {
+      // 加载缓存特征与专辑简介
+      const cachedFeatures = await this.db.getAllTrackFeatures();
+      const albumCache = await this.db.getAlbumCacheMap();
 
-    // 增量补齐待分类歌曲的专辑简介（仅请求缺失的，速度极快）
-    if (settings.fetchAlbumIntro !== false && diff.toClassify.length > 0) {
-      const targetAlbumIds = diff.toClassify.map((x) => x.track.albumId).filter(Boolean);
-      const missingCount = [...new Set(targetAlbumIds.filter((id) => id !== '0' && !albumCache.has(String(id))))].length;
-      if (missingCount > 0) {
-        report(`正在补齐 ${missingCount} 张新增曲目所属专辑简介...`);
-        const fetched = await this.kugou.fetchAlbumIntros(targetAlbumIds, albumCache, null, signal);
-        if (fetched.length > 0) {
-          await this.db.upsertAlbumCacheBatch(fetched);
-          for (const a of fetched) albumCache.set(String(a.albumId), a);
+      // 增量补齐待分类歌曲的专辑简介（仅请求缺失的，速度极快）
+      if (settings.fetchAlbumIntro !== false) {
+        const targetAlbumIds = diff.toClassify.map((x) => x.track.albumId).filter(Boolean);
+        const missingCount = [...new Set(targetAlbumIds.filter((id) => id !== '0' && !albumCache.has(String(id))))].length;
+        if (missingCount > 0) {
+          report(`正在补齐 ${missingCount} 张新增曲目所属专辑简介...`);
+          const fetched = await this.kugou.fetchAlbumIntros(targetAlbumIds, albumCache, null, signal);
+          if (fetched.length > 0) {
+            await this.db.upsertAlbumCacheBatch(fetched);
+            for (const a of fetched) albumCache.set(String(a.albumId), a);
+          }
         }
       }
-    }
 
-    // 提取全量红心与 AI 歌单特征
-    report('正在提取曲目特征并构建本地画像模型...');
-    const featureMap = new Map();
-    const featuresToSave = [];
-    const allTracksMap = new Map();
-    for (const t of likedData.tracks) allTracksMap.set(t.trackKey, t);
-    for (const pl of aiLoaded) {
-      for (const t of pl.tracks) {
-        if (!allTracksMap.has(t.trackKey)) allTracksMap.set(t.trackKey, t);
+      // 提取全量红心与 AI 歌单特征
+      report('正在提取曲目特征并构建本地画像模型...');
+      const featuresToSave = [];
+      const allTracksMap = new Map();
+      for (const t of likedData.tracks) allTracksMap.set(t.trackKey, t);
+      for (const pl of aiLoaded) {
+        for (const t of pl.tracks) {
+          if (!allTracksMap.has(t.trackKey)) allTracksMap.set(t.trackKey, t);
+        }
       }
-    }
 
-    for (const t of allTracksMap.values()) {
-      const feat = extractTrackFeature(t, albumCache, cachedFeatures.get(t.trackKey));
-      featureMap.set(t.trackKey, feat);
-      if (!cachedFeatures.has(t.trackKey)) featuresToSave.push(feat);
-    }
-    if (featuresToSave.length > 0) {
-      await this.db.upsertTrackFeaturesBatch(featuresToSave);
-    }
+      for (const t of allTracksMap.values()) {
+        const feat = extractTrackFeature(t, albumCache, cachedFeatures.get(t.trackKey));
+        featureMap.set(t.trackKey, feat);
+        if (!cachedFeatures.has(t.trackKey)) featuresToSave.push(feat);
+      }
+      if (featuresToSave.length > 0) {
+        await this.db.upsertTrackFeaturesBatch(featuresToSave);
+      }
 
-    // 训练本地模型（供本地分类与大模型 Few-shot 检索）
-    const feedback = await this.db.getRecentFeedback();
-    const trainingDataset = buildTrainingDataset(likedData.tracks, aiLoaded, featureMap, feedback);
-    this.localModel.fit(trainingDataset, profiles);
+      // 训练本地模型（供本地分类与大模型 Few-shot 检索）
+      const feedback = await this.db.getRecentFeedback();
+      trainingDataset = buildTrainingDataset(likedData.tracks, aiLoaded, featureMap, feedback);
+      this.localModel.fit(trainingDataset, profiles);
 
-    // 分类推荐
-    const classifyEntries = diff.toClassify.map((item) => ({
-      ...item,
-      feature: featureMap.get(item.track.trackKey),
-    }));
+      // 分类推荐
+      const classifyEntries = diff.toClassify.map((item) => ({
+        ...item,
+        feature: featureMap.get(item.track.trackKey),
+      }));
 
-    const llmProfile = await this.getActiveLlmProfile(settings);
-    let classifyResult = { predictions: [], warnings: [], llmUsedCount: 0, effectiveMode: settings.classifierMode };
-
-    if (classifyEntries.length > 0) {
+      const llmProfile = await this.getActiveLlmProfile(settings);
+      if (settings.classifierMode !== 'local') await cache.loadAnswers();
       const modeLabel = settings.classifierMode === 'local' ? '纯本地离线模式' : '大模型 AI 模式';
       report(`正在为 ${classifyEntries.length} 首曲目生成分类推荐（${modeLabel}）...`);
       classifyResult = await this.orchestrator.classifyTracks({
@@ -185,8 +188,11 @@ export class AiPlaylistSyncService {
           report(`正在调用大模型分类：第 ${batchNo}/${totalBatches} 批...`);
         },
         signal,
+        cache,
       });
     }
+
+    if (full || classifyResult.llmUsedCount) await cache.saveAnswers();
 
     // 检测 EchoMusic 宿主「刚点红心立刻取消导致本地变灰但云端残留」的残留曲目
     const playlistStore = this.ctx.stores?.playlist;
@@ -224,6 +230,9 @@ export class AiPlaylistSyncService {
 
     this.lastSnapshot = {
       scannedAt: Date.now(),
+      full,
+      cachedPlaylistCount: cache.hits,
+      cachedPredictionCount: classifyResult.cachedCount || 0,
       userId,
       playlistGroups: { ...settings.playlistGroups },
       ruleVersion: JSON.stringify(settings.playlistRules || {}),
@@ -252,11 +261,19 @@ export class AiPlaylistSyncService {
     const settings = await this.db.getSettings();
     this.checkPreviewGroups(settings);
     const llmProfile = await this.getActiveLlmProfile(settings);
-    return this.orchestrator.reclassifySelectedWithLlm({
+    const result = await this.orchestrator.reclassifySelectedWithLlm({
       items,
       profiles: this.lastSnapshot.profiles,
       llmProfile,
     });
+    if (result.updated) {
+      const cache = new ScanCache(this.db, this.lastSnapshot.userId);
+      await cache.loadAnswers();
+      const selected = new Set(items.map((p) => p.trackKey));
+      for (const [key, value] of cache.answers) if (selected.has(value.trackKey)) cache.answers.delete(key);
+      await cache.saveAnswers();
+    }
+    return result;
   }
 
   /**
@@ -266,6 +283,7 @@ export class AiPlaylistSyncService {
     if (!this.lastSnapshot?.liked?.listId) throw new Error('请先执行扫描');
     if (!track?.fileId) throw new Error('缺少有效的云端 fileId，无法删除');
     const likedListId = this.lastSnapshot.liked.listId;
+    await this.db.invalidatePlaylists([likedListId]);
     await this.kugou.deleteTracksRaw(likedListId, [track.fileId]);
 
     // 同步清理当前预览快照和宿主内存状态
@@ -334,6 +352,7 @@ export class AiPlaylistSyncService {
     }
 
     const plan = {
+      userId: snap.userId,
       likedCountBefore: snap.liked.tracks.length,
       removals: snap.diff.circuitBreaker.tripped ? [] : snap.diff.allRemovals,
       additions: [...addMap.values()],

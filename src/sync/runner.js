@@ -201,7 +201,10 @@ export async function executeSyncPlan({
     // 1. 执行前快照漂移与熔断二次校验（TOCTOU 防护）
     const userId = await kugouClient.getCurrentUserId(signal);
     const catalog = await kugouClient.getAllUserPlaylists(signal);
-    const { liked } = kugouClient.classifyOwnedPlaylists(catalog, userId, settings.prefix);
+    if (plan.userId && String(userId) !== String(plan.userId)) throw new Error('酷狗账号已切换，请重新扫描');
+    const { liked, aiPlaylists } = kugouClient.classifyOwnedPlaylists(catalog, userId, settings.prefix);
+    const owned = new Set(aiPlaylists.map((p) => p.listId));
+    if (involvedListIds.some((id) => !owned.has(id))) throw new Error('目标歌单已变化，请重新扫描');
     const freshLiked = await kugouClient.readPlaylistTracks(liked.listId, liked.name, signal);
     likedCountBefore = freshLiked.tracks.length;
     const likedKeySet = buildMatchKeySet(freshLiked.tracks);
@@ -213,6 +216,20 @@ export async function executeSyncPlan({
         throw new Error(`执行前熔断拦截：${cb.reason}`);
       }
     }
+
+    // 独占专题在预览后也可能发生变化。执行前按最新曲目复核冲突。
+    const exclusiveTracks = [];
+    if (plan.removals?.some((it) => it.selected && it.reasonType === 'exclusive_conflict')) {
+      for (const list of aiPlaylists) {
+        const profile = profileById.get(list.listId);
+        if (profile?.isExclusive && profile.enabled !== false) {
+          const live = await kugouClient.readPlaylistTracks(list.listId, list.name, signal);
+          exclusiveTracks.push(...live.tracks);
+        }
+      }
+    }
+    const exclusiveSet = buildMatchKeySet(exclusiveTracks);
+    await db.invalidatePlaylists?.(involvedListIds);
 
     // 2. 阶段 A：先清理非红心 & 独占冲突
     const delBatchSize = Math.max(1, Number(settings.batchSizeDel || 40));
@@ -229,7 +246,8 @@ export async function executeSyncPlan({
 
       const validItems = group.items.filter((it) => {
         const liveTrack = liveByFileId.get(String(it.fileId));
-        if (!liveTrack) return false;
+        if (!liveTrack || liveTrack.trackKey !== it.track.trackKey) return false;
+        if (it.reasonType === 'exclusive_conflict' && !hasTrackMatch(liveTrack, exclusiveSet)) return false;
         if (it.reasonType === 'unliked' && hasTrackMatch(liveTrack, likedKeySet)) {
           // 用户在预览后又补点了红心 -> 跳过删除！
           return false;
@@ -421,6 +439,7 @@ export async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings })
   const maxMs = Number(settings.throttleMaxMs ?? 600);
 
   try {
+    await db.invalidatePlaylists?.(okItems.map((item) => item.listId));
     // 1. 反向恢复原 remove -> 重新 add 回对应歌单
     const toRestoreByList = new Map();
     const toUndoAddByList = new Map();

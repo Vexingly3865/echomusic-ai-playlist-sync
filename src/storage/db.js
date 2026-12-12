@@ -208,6 +208,13 @@ export class PluginDatabase {
     if (!res?.ok) throw new Error(res?.error || `保存配置 ${key} 失败`);
   }
 
+  async invalidatePlaylists(ids) {
+    const uniqueIds = [...new Set(ids.map(String))].filter((id) => /^\d+$/.test(id));
+    await this._execTxChunked(uniqueIds.map((id) => ({
+      sql: 'DELETE FROM kv_store WHERE key GLOB ?', params: ['scan:v1:*:' + id],
+    })));
+  }
+
   async getSettings(strict = false) {
     const saved = await this.getKv('settings', {}, strict);
     return { ...DEFAULT_SETTINGS, ...(saved || {}) };

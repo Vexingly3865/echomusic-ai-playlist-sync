@@ -19,6 +19,7 @@ function formatTime(ts) {
 function sourceBadgeLabel(source) {
   if (source === 'manual-memory') return '历史偏好';
   if (source === 'manual') return '手动调整';
+  if (source === 'llm-cache') return 'AI 缓存';
   if (source === 'cloud-llm') return '云端 AI';
   if (source === 'local-llm') return '本机 AI';
   if (source === 'local-rule') return '规则';
@@ -72,7 +73,7 @@ export function createMainPage(ctx, service, { openSettings }) {
       onMounted(loadInitial);
 
       // ---------- 核心：一键整理（扫描差异 → 展示预览 → 确认后后台执行） ----------
-      const handleScanPreview = async () => {
+      const handleScanPreview = async (full = false) => {
         busy.value = true;
         organizeReport.value = null;
         previewOpen.value = false;
@@ -82,7 +83,7 @@ export function createMainPage(ctx, service, { openSettings }) {
           currentMode.value = s.classifierMode || 'cloud';
           const res = await service.scanAndPreview((msg) => {
             statusText.value = msg;
-          });
+          }, null, { full });
           snapshot.value = res;
           if (res.diff.allRemovals.length === 0 && res.predictions.length === 0) {
             previewOpen.value = false;
@@ -256,11 +257,21 @@ export function createMainPage(ctx, service, { openSettings }) {
                 {
                   class: 'aips-btn aips-btn-primary aips-btn-hero',
                   disabled: busy.value,
-                  onClick: handleScanPreview,
+                  onClick: () => handleScanPreview(false),
                 },
                 busy.value ? '正在扫描与分类...' : '一键整理歌单'
               ),
+              h('button', {
+                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value,
+                title: '重新读取全部歌单，为待分类曲目重新生成推荐',
+                onClick: () => handleScanPreview(true),
+              }, '完整扫描'),
             ]),
+            !busy.value && (previewOpen.value || rep?.status === 'noop') &&
+              (snapshot.value?.cachedPlaylistCount || snapshot.value?.cachedPredictionCount)
+              ? h('div', { class: 'aips-text-xs aips-muted aips-mt-12' },
+                  `本次复用 ${snapshot.value.cachedPlaylistCount} 张歌单 · ${snapshot.value.cachedPredictionCount} 首 AI 推荐`)
+              : null,
             statusText.value
               ? h('div', { class: 'aips-status-line aips-mt-12' }, statusText.value)
               : lastRun && !rep

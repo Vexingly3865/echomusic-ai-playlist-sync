@@ -327,3 +327,107 @@ test('歌单规则按 ID 保存，改名后继续应用，过期预览不能执�
   await service.db.saveSettings({ playlistRules: {} });
   await assert.rejects(service.runConfirmedSync(), /歌单规则已更改/);
 });
+
+test('增量扫描仅实读变更的歌单，按输入复用有效推荐，改规则与完整扫描强制更新', async (t) => {
+  const { service, ctx } = await fixture(t);
+  const api = ctx.kugou.playlist;
+  const catalog = api.getUserPlaylists;
+  const detail = api.getPlaylistTracksNew;
+  const versions = [0, 1, 1, 1, 1];
+  const reads = [];
+  const calls = [];
+  api.getUserPlaylists = () => {
+    const res = catalog();
+    for (const list of res.data.info) list.list_ver = versions[list.listid];
+    return res;
+  };
+  api.getPlaylistTracksNew = (id) => {
+    reads.push(id);
+    const res = detail(id);
+    res.data.list_ver = versions[id];
+    return res;
+  };
+  service.llmClient.classifyBatch = async (_profile, items) => {
+    calls.push(items.length);
+    return { results: items.map((item) => ({
+      id: item.trackKey, playlists: ['【AI】工作', '【AI】90后'], confidence: 0.9,
+    })) };
+  };
+  await service.db.saveSettings({ classifierMode: 'cloud', playlistGroups: { 2: 'scene', 3: 'era', 4: 'exclusive' } });
+  const first = await service.scanAndPreview();
+  assert.equal(first.llmUsedCount, 2);
+  assert.equal(reads.length, 4);
+  const second = await service.scanAndPreview();
+  assert.equal(second.cachedPlaylistCount, 4);
+  assert.equal(second.cachedPredictionCount, 2);
+  assert.deepEqual(calls, [2]);
+  assert.equal(reads.length, 4);
+  versions[3]++;
+  await service.scanAndPreview();
+  assert.deepEqual(reads.slice(4), ['3']);
+  await service.reclassifyItemsWithLlm(second.predictions.slice(0, 1));
+  assert.equal((await service.scanAndPreview()).cachedPredictionCount, 1);
+  await service.db.saveSettings({ playlistRules: { 2: { description: '陪伴写作' } } });
+  assert.equal((await service.scanAndPreview()).cachedPredictionCount, 0);
+  const full = await service.scanAndPreview(null, null, { full: true });
+  assert.equal(full.cachedPlaylistCount, 0);
+  assert.equal(full.cachedPredictionCount, 0);
+  assert.equal(reads.length, 9);
+  assert.deepEqual(calls, [2, 1, 1, 2, 2]);
+});
+
+test('目录无版本号时核实首页，只在首页、总数与有效版本均匹配时跳过后续页', async (t) => {
+  const { service, ctx, lists } = await fixture(t);
+  await service.db.saveSettings({ classifierMode: 'local' });
+  const api = ctx.kugou.playlist;
+  const read = api.getPlaylistTracksNew;
+  const pages = [];
+  let version = 1;
+  api.getPlaylistTracksNew = (id, page) => {
+    const res = read(id);
+    if (id === '1') {
+      pages.push(page);
+      res.data.list_ver = version;
+      res.data.info = res.data.info.slice((page - 1) * 2, page * 2);
+    }
+    return res;
+  };
+  await service.scanAndPreview();
+  await service.scanAndPreview();
+  assert.deepEqual(pages, [1, 2, 1]);
+  lists[1].ids[0] = 8;
+  assert.equal((await service.scanAndPreview()).liked.tracks[0].fileId, 8);
+  version = 0;
+  await service.scanAndPreview();
+  await service.scanAndPreview();
+  assert.deepEqual(pages.slice(3), [1, 2, 1, 2, 1, 2]);
+});
+
+test('预览后独占冲突消失则不移出，执行前清除涉及歌单的缓存', async (t) => {
+  const { service, ctx, lists } = await fixture(t);
+  await service.db.saveSettings({ classifierMode: 'local', playlistGroups: { 4: 'exclusive' } });
+  const snap = await service.scanAndPreview();
+  assert.equal(snap.diff.exclusiveConflicts.length, 2);
+  for (const item of snap.predictions) item.skipped = true;
+  lists[4].ids = [];
+  ctx.kugou.playlist.deletePlaylistTrack = () => assert.fail('不应移出');
+  const result = await service.runConfirmedSync();
+  assert.equal(result.actualRemove, 0);
+  assert.equal(await service.db.getKv('scan:v1:7:2'), null);
+  assert.ok(await service.db.getKv('scan:v1:7:1'));
+});
+
+test('失败的模型调用不缓存，无待分类项时跳过特征提取和模型训练', async (t) => {
+  const { service, lists } = await fixture(t);
+  let attempts = 0;
+  service.llmClient.classifyBatch = async () => { attempts++; throw new Error('测试异常'); };
+  await service.db.saveSettings({ classifierMode: 'cloud' });
+  await service.scanAndPreview();
+  await service.scanAndPreview();
+  assert.equal(attempts, 2);
+  lists[1].ids = [1];
+  service.db.getAllTrackFeatures = () => assert.fail('不应提取');
+  service.localModel.fit = () => assert.fail('不应训练');
+  const snap = await service.scanAndPreview();
+  assert.equal(snap.predictions.length, 0);
+});

@@ -34,6 +34,7 @@ export class ClassificationOrchestrator {
     settings = {},
     onProgress = null,
     signal = null,
+    cache = null,
   }) {
     const enabledProfiles = (profiles || []).filter((p) => p.enabled !== false);
     const profileById = new Map(enabledProfiles.map((p) => [String(p.listId), p]));
@@ -79,7 +80,29 @@ export class ClassificationOrchestrator {
     }
 
     // 决定哪些条目发给大模型（强规则命中的独占曲目可直接确定，其余全部交由大模型）
-    const toLlm = predictions.filter((p) => !['local-rule', 'manual-memory'].includes(p.source));
+    const toLlm = [];
+    const keys = new Map();
+    let cachedCount = 0;
+    for (const item of predictions) {
+      if (['local-rule', 'manual-memory'].includes(item.source)) continue;
+      if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
+      const key = cache && await cache.signature(llmProfile, item, enabledProfiles).catch(() => null);
+      const saved = key && cache.answers.get(key);
+      if (saved && saved.trackKey === item.trackKey && Number.isFinite(saved.confidence)) {
+        const checked = constrain(item, saved.playlists, enabledProfiles, this.localModel.corrections?.get(item.trackKey));
+        if (checked.valid && checked.listIds.length) {
+          item.selectedListIds = checked.listIds;
+          item.confidence = saved.confidence;
+          item.needsReview = Boolean(saved.needsReview);
+          item.source = 'llm-cache';
+          item.reasons = ['复用相同条件下的大模型分类'];
+          cachedCount++;
+          continue;
+        }
+      }
+      if (key) keys.set(item, key);
+      toLlm.push(item);
+    }
 
     let llmUsedCount = 0;
     const totalBatches = Math.ceil(toLlm.length / batchSize);
@@ -106,6 +129,7 @@ export class ClassificationOrchestrator {
             item.source = llmProfile.providerType === 'ollama' ? 'local-llm' : 'cloud-llm';
             item.reasons = hit.reason ? [hit.reason] : ['大模型结合历史偏好推荐'];
             item.needsReview = hit.needsReview || (!checked.isExclusiveResult && checked.missingDimensions.length > 0);
+            if (checked.valid && keys.has(item)) cache.remember(keys.get(item), item);
             llmUsedCount++;
           }
         }
@@ -124,7 +148,7 @@ export class ClassificationOrchestrator {
       item.selectedPlaylistNames = item.selectedListIds.map((id) => profileById.get(id)?.name || id);
     }
 
-    return { predictions, warnings, llmUsedCount, effectiveMode };
+    return { predictions, warnings, llmUsedCount, cachedCount, effectiveMode };
   }
 
   /**

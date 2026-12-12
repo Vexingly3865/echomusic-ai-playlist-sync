@@ -278,7 +278,7 @@ export class KugouClient {
     };
   }
 
-  async readPlaylistTracks(listId, listName = '', signal) {
+  async readPlaylistTracks(listId, listName = '', signal, cached = null) {
     const idStr = String(listId);
     for (let retry = 0; retry < 3; retry++) {
       const rows = [];
@@ -317,6 +317,12 @@ export class KugouClient {
         if (page === 1) {
           expectedCount = Number(data.count);
           listVer = data.list_ver;
+          if (cached && expectedCount === cached.tracks.length && String(listVer) === String(cached.listVer) &&
+              data.info.length > 0 && data.info.length < expectedCount && data.info.every((raw, i) => {
+                const track = cached.tracks[i];
+                return Number(raw.fileid) === track.fileId && normalizeHash(raw.hash) === track.hash &&
+                  normalizeMixId(raw.mixsongid ?? raw.album_audio_id) === track.mixId;
+              })) return cached;
         } else if (Number(data.count) !== expectedCount || data.list_ver !== listVer) {
           drifted = true;
           break;

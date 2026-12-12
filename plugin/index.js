@@ -133,6 +133,234 @@ __exports.DEFAULT_LLM_PROFILE = DEFAULT_LLM_PROFILE;
 
 });
 
+__define("./classifier/promptBuilder.js", (__require, __exports) => {
+const { DIMENSION_LABELS } = __require("./constants.js");
+
+/**
+ * 组装发送给云端/本机大模型的 System Prompt 与 User Prompt：
+ * - 注入当前全部启用【AI】歌单的名称、维度分组、独占约束、语义定义；
+ * - 为每首待分类歌曲注入脱敏后的公开元数据 + 本地检索出的 Top-K 个人历史 Few-shot 样例；
+ * - 绝不包含酷狗账号 Token / Cookie / UserID 等任何私密信息。
+ */
+function buildClassificationMessages({
+  items,
+  profiles,
+  extraSystemPrompt = '',
+}) {
+  const enabledProfiles = (profiles || []).filter((p) => p.enabled !== false);
+  const byDim = new Map();
+  for (const p of enabledProfiles) {
+    const dim = p.isExclusive ? 'exclusive' : p.dimensionGroup || 'scene';
+    if (!byDim.has(dim)) byDim.set(dim, []);
+    byDim.get(dim).push(p);
+  }
+
+  const playlistLines = [];
+  for (const [dim, list] of byDim) {
+    const dimLabel = DIMENSION_LABELS[dim] || dim;
+    playlistLines.push(`### ${dimLabel}${dim === 'exclusive' ? '（互斥独占：命中后不得再选其他任何歌单）' : '（普通维度：同维度可多选；非独占歌曲应覆盖每个普通维度）'}`);
+    for (const p of list) {
+      const meta = [];
+      if (p.keywords?.length) meta.push('优先关键词：' + p.keywords.join('、'));
+      if (p.excludeKeywords?.length) meta.push('排除词：' + p.excludeKeywords.join('、'));
+      if (p.lastCount) meta.push(`现有 ${p.lastCount} 首`);
+      if (p.avgBpm) meta.push(`平均 BPM ${p.avgBpm}`);
+      const samples = Array.isArray(p.sampleTracks) && p.sampleTracks.length
+        ? `；代表曲目：${p.sampleTracks.slice(0, 8).join(' / ')}`
+        : '';
+      const desc = p.description ? `；说明：${p.description}` : '';
+      playlistLines.push(`- **${p.name}**${meta.length ? `（${meta.join('，')}）` : ''}${samples}${desc}`);
+    }
+  }
+
+  const allowedNames = enabledProfiles.map((p) => p.name);
+
+  const systemPrompt = [
+    '你是一个专业的私人音乐歌单分类助手。请直接根据用户的现有歌单名称、每个歌单已有的代表曲目风格，以及每首歌附带的个人历史相似曲目（similarHistory），自行把握用户的分类维度、语义边界和听歌品味，为待分类歌曲分配最合适的歌单。',
+    '',
+    '## 目标歌单列表（由系统动态发现）',
+    ...playlistLines,
+    '',
+    '## 分类原则',
+    `1. 返回的每个歌单名必须严格出自以下白名单：${JSON.stringify(allowedNames)}。`,
+    '2. **独占互斥规则**：若某首歌属于独占歌单（如特定游戏/专题原声歌单），只返回该独占歌单，禁止同时返回任何场景或年代歌单。',
+    '3. **多维度覆盖规则**：对于非独占歌曲，应覆盖其缺失的每一个普通维度（例如同时给出至少 1 个场景歌单 + 至少 1 个年代歌单）；同一维度内允许跨类多选。',
+    '4. **年代判定规则**：年代类歌单按「原曲走红与传唱/翻红年代及各代听众熟悉度」判断，不要被重录版/精选集/Live 版的新发行年份误导；跨代流行或近年翻红的老歌可同时选多个年代。',
+    '5. **版本感知规则**：同曲不同版本（如氛围版 vs 戏腔版、钢琴现场版 vs 原版、DJ/Remix 版）按该具体版本的实际编曲、节奏与氛围判断。',
+    '6. **对齐用户品味**：高度参考 `similarHistory`（用户曲库里最相似的历史歌曲及其真实归属）和各歌单的代表曲目，保持与用户已有歌单高度一致的分类标准。',
+    '7. 若某首歌已有部分歌单（`existingPlaylists`），重点补齐其 `missingDimensions`。',
+    '',
+    '## 输出格式（严格 JSON，禁止输出多余解释文字）',
+    '返回 JSON 对象：',
+    '{"results":[{"id":"曲目id","playlists":["歌单名1","歌单名2"],"confidence":0.88,"reason":"简短中文理由(<=40字)","needsReview":false}]}',
+  ].join('\n');
+
+  // 严格脱敏：仅包含公开曲目元数据与相似历史样例
+  const payloadItems = items.map((entry, idx) => {
+    const f = entry.feature;
+    return {
+      id: entry.trackKey || String(idx + 1),
+      title: f.title || f.name,
+      artists: f.singers,
+      album: f.albumName,
+      bpm: f.bpm > 0 ? Math.round(f.bpm) : null,
+      publishDate: f.publishDate || null,
+      lang: f.detectedLang,
+      versionTags: f.versionTags,
+      rerecordSuspect: Boolean(f.isRerecordSuspect),
+      gameHint: Boolean(f.isGameAlbumHint),
+      albumIntro: f.albumIntro ? f.albumIntro.slice(0, 180) : '',
+      existingPlaylists: (entry.existingPlaylists || []).map((p) => p.name),
+      missingDimensions: entry.missingDimensions || [],
+      similarHistory: (entry.fewShotNeighbors || []).slice(0, 4).map((nb) => ({
+        name: nb.sample.feature.name,
+        bpm: nb.sample.feature.bpm > 0 ? Math.round(nb.sample.feature.bpm) : null,
+        playlists: nb.playlistNames,
+        manuallyConfirmed: !!nb.sample.manual,
+      })),
+    };
+  });
+
+  const userPrompt = `请对以下 ${payloadItems.length} 首歌曲进行精准分类，并严格按 JSON 格式返回结果：\n${JSON.stringify(payloadItems)}`;
+
+  return [
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: userPrompt },
+  ];
+}
+
+/**
+ * 鲁棒解析大模型返回的 JSON 文本（兼容 ```json 代码块或前后杂文字）
+ */
+function parseLlmClassificationJson(rawContent) {
+  const text = String(rawContent || '').trim();
+  if (!text) throw new Error('大模型返回内容为空');
+
+  const candidates = [text];
+  const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch) candidates.unshift(fenceMatch[1].trim());
+
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push(text.slice(firstBrace, lastBrace + 1));
+  }
+
+  let parsed = null;
+  for (const cand of candidates) {
+    try {
+      parsed = JSON.parse(cand);
+      break;
+    } catch {
+      // try next
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('无法解析大模型返回的 JSON 分类结果');
+  }
+
+  const list = Array.isArray(parsed) ? parsed : parsed.results || parsed.items || parsed.tracks;
+  if (!Array.isArray(list)) {
+    throw new Error('大模型返回 JSON 缺少 results 数组');
+  }
+
+  return list.map((item) => ({
+    id: String(item.id ?? item.trackKey ?? '').trim(),
+    playlists: Array.isArray(item.playlists) ? item.playlists.map((p) => String(p).trim()).filter(Boolean) : [],
+    confidence: Number.isFinite(Number(item.confidence))
+      ? Math.max(0, Math.min(1, Number(item.confidence)))
+      : 0.8,
+    reason: String(item.reason || '').trim().slice(0, 120),
+    needsReview: Boolean(item.needsReview),
+  }));
+}
+
+__exports.buildClassificationMessages = buildClassificationMessages;
+__exports.parseLlmClassificationJson = parseLlmClassificationJson;
+
+});
+
+__define("./storage/scanCache.js", (__require, __exports) => {
+const { buildClassificationMessages } = __require("./classifier/promptBuilder.js");
+
+const MAX_AGE = 24 * 60 * 60 * 1000;
+const validVersion = (value) => /^[1-9]\d*$/.test(String(value));
+
+function validSnapshot(snap, list) {
+  if (!snap || Date.now() - snap.savedAt > MAX_AGE || !Number.isFinite(snap.savedAt)) return false;
+  if (snap.listId !== list.listId || snap.globalId !== list.globalId || !validVersion(snap.listVer)) return false;
+  if (!Array.isArray(snap.tracks) || snap.tracks.length !== list.count) return false;
+  if (snap.tracks.some((track) => !track?.trackKey || !track.fileId)) return false;
+  return new Set(snap.tracks.map((t) => t.fileId)).size === list.count;
+}
+
+// 只缓存规范化的歌单曲目，不缓存宿主原始响应。确认执行和撤销始终实读。
+class ScanCache {
+  constructor(db, userId, full) {
+    this.db = db;
+    this.prefix = 'scan:v1:' + userId + ':';
+    this.full = full;
+    this.hits = 0;
+    this.answers = new Map();
+  }
+
+  async playlist(client, list, signal) {
+    if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
+    const key = this.prefix + list.listId;
+    const cached = this.full ? null : await this.db.getKv(key).catch(() => null);
+    const usable = validSnapshot(cached, list);
+    const version = list.raw?.list_ver;
+    if (usable && validVersion(version) && String(cached.listVer) === String(version)) {
+      this.hits++;
+      return cached;
+    }
+    // 有的目录不返回版本号，此时第一分页的版本、数量和首批身份都一致才复用其余页。
+    const result = await client.readPlaylistTracks(list.listId, list.name, signal, usable && !validVersion(version) ? cached : null);
+    if (result === cached) {
+      this.hits++;
+      return result;
+    }
+    const entry = validVersion(result.listVer) ? {
+      savedAt: Date.now(), listId: list.listId, globalId: list.globalId, listVer: result.listVer, tracks: result.tracks,
+    } : null;
+    await this.db.setKv(key, entry).catch(() => {});
+    return result;
+  }
+
+  async loadAnswers() {
+    if (this.full) return;
+    const rows = await this.db.getKv(this.prefix + 'answers', []).catch(() => []);
+    if (Array.isArray(rows)) {
+      for (const row of rows) {
+        if (row?.key && Array.isArray(row.playlists) && Date.now() - row.at < MAX_AGE) this.answers.set(row.key, row);
+      }
+    }
+  }
+
+  async signature(profile, item, profiles) {
+    const { id, providerType, baseUrl, model, temperature, maxTokens, extraSystemPrompt } = profile;
+    const input = buildClassificationMessages({ items: [item], profiles, extraSystemPrompt });
+    const encoded = JSON.stringify([id, providerType, baseUrl, model, temperature, maxTokens, profiles.map((p) => p.listId), input]);
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(encoded));
+    return Array.from(new Uint8Array(hash), (n) => n.toString(16).padStart(2, '0')).join('');
+  }
+
+  remember(key, item) {
+    this.answers.set(key, {
+      key, at: Date.now(), trackKey: item.trackKey, playlists: [...item.selectedListIds],
+      confidence: item.confidence, needsReview: item.needsReview,
+    });
+  }
+
+  async saveAnswers() {
+    await this.db.setKv(this.prefix + 'answers', [...this.answers.values()].slice(-2000)).catch(() => {});
+  }
+}
+
+__exports.ScanCache = ScanCache;
+
+});
+
 __define("./storage/db.js", (__require, __exports) => {
 const { DB_NAME, DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, KNOWN_PLAYLIST_PRESETS, PLAYLIST_GROUPS } = __require("./constants.js");
 
@@ -342,6 +570,13 @@ class PluginDatabase {
     const { sql, params } = this._kvStatement(key, value);
     const res = await this.db.run(sql, params);
     if (!res?.ok) throw new Error(res?.error || `保存配置 ${key} 失败`);
+  }
+
+  async invalidatePlaylists(ids) {
+    const uniqueIds = [...new Set(ids.map(String))].filter((id) => /^\d+$/.test(id));
+    await this._execTxChunked(uniqueIds.map((id) => ({
+      sql: 'DELETE FROM kv_store WHERE key GLOB ?', params: ['scan:v1:*:' + id],
+    })));
   }
 
   async getSettings(strict = false) {
@@ -1219,7 +1454,7 @@ class KugouClient {
     };
   }
 
-  async readPlaylistTracks(listId, listName = '', signal) {
+  async readPlaylistTracks(listId, listName = '', signal, cached = null) {
     const idStr = String(listId);
     for (let retry = 0; retry < 3; retry++) {
       const rows = [];
@@ -1258,6 +1493,12 @@ class KugouClient {
         if (page === 1) {
           expectedCount = Number(data.count);
           listVer = data.list_ver;
+          if (cached && expectedCount === cached.tracks.length && String(listVer) === String(cached.listVer) &&
+              data.info.length > 0 && data.info.length < expectedCount && data.info.every((raw, i) => {
+                const track = cached.tracks[i];
+                return Number(raw.fileid) === track.fileId && normalizeHash(raw.hash) === track.hash &&
+                  normalizeMixId(raw.mixsongid ?? raw.album_audio_id) === track.mixId;
+              })) return cached;
         } else if (Number(data.count) !== expectedCount || data.list_ver !== listVer) {
           drifted = true;
           break;
@@ -2411,153 +2652,6 @@ __exports.LocalPlaylistModel = LocalPlaylistModel;
 
 });
 
-__define("./classifier/promptBuilder.js", (__require, __exports) => {
-const { DIMENSION_LABELS } = __require("./constants.js");
-
-/**
- * 组装发送给云端/本机大模型的 System Prompt 与 User Prompt：
- * - 注入当前全部启用【AI】歌单的名称、维度分组、独占约束、语义定义；
- * - 为每首待分类歌曲注入脱敏后的公开元数据 + 本地检索出的 Top-K 个人历史 Few-shot 样例；
- * - 绝不包含酷狗账号 Token / Cookie / UserID 等任何私密信息。
- */
-function buildClassificationMessages({
-  items,
-  profiles,
-  extraSystemPrompt = '',
-}) {
-  const enabledProfiles = (profiles || []).filter((p) => p.enabled !== false);
-  const byDim = new Map();
-  for (const p of enabledProfiles) {
-    const dim = p.isExclusive ? 'exclusive' : p.dimensionGroup || 'scene';
-    if (!byDim.has(dim)) byDim.set(dim, []);
-    byDim.get(dim).push(p);
-  }
-
-  const playlistLines = [];
-  for (const [dim, list] of byDim) {
-    const dimLabel = DIMENSION_LABELS[dim] || dim;
-    playlistLines.push(`### ${dimLabel}${dim === 'exclusive' ? '（互斥独占：命中后不得再选其他任何歌单）' : '（普通维度：同维度可多选；非独占歌曲应覆盖每个普通维度）'}`);
-    for (const p of list) {
-      const meta = [];
-      if (p.keywords?.length) meta.push('优先关键词：' + p.keywords.join('、'));
-      if (p.excludeKeywords?.length) meta.push('排除词：' + p.excludeKeywords.join('、'));
-      if (p.lastCount) meta.push(`现有 ${p.lastCount} 首`);
-      if (p.avgBpm) meta.push(`平均 BPM ${p.avgBpm}`);
-      const samples = Array.isArray(p.sampleTracks) && p.sampleTracks.length
-        ? `；代表曲目：${p.sampleTracks.slice(0, 8).join(' / ')}`
-        : '';
-      const desc = p.description ? `；说明：${p.description}` : '';
-      playlistLines.push(`- **${p.name}**${meta.length ? `（${meta.join('，')}）` : ''}${samples}${desc}`);
-    }
-  }
-
-  const allowedNames = enabledProfiles.map((p) => p.name);
-
-  const systemPrompt = [
-    '你是一个专业的私人音乐歌单分类助手。请直接根据用户的现有歌单名称、每个歌单已有的代表曲目风格，以及每首歌附带的个人历史相似曲目（similarHistory），自行把握用户的分类维度、语义边界和听歌品味，为待分类歌曲分配最合适的歌单。',
-    '',
-    '## 目标歌单列表（由系统动态发现）',
-    ...playlistLines,
-    '',
-    '## 分类原则',
-    `1. 返回的每个歌单名必须严格出自以下白名单：${JSON.stringify(allowedNames)}。`,
-    '2. **独占互斥规则**：若某首歌属于独占歌单（如特定游戏/专题原声歌单），只返回该独占歌单，禁止同时返回任何场景或年代歌单。',
-    '3. **多维度覆盖规则**：对于非独占歌曲，应覆盖其缺失的每一个普通维度（例如同时给出至少 1 个场景歌单 + 至少 1 个年代歌单）；同一维度内允许跨类多选。',
-    '4. **年代判定规则**：年代类歌单按「原曲走红与传唱/翻红年代及各代听众熟悉度」判断，不要被重录版/精选集/Live 版的新发行年份误导；跨代流行或近年翻红的老歌可同时选多个年代。',
-    '5. **版本感知规则**：同曲不同版本（如氛围版 vs 戏腔版、钢琴现场版 vs 原版、DJ/Remix 版）按该具体版本的实际编曲、节奏与氛围判断。',
-    '6. **对齐用户品味**：高度参考 `similarHistory`（用户曲库里最相似的历史歌曲及其真实归属）和各歌单的代表曲目，保持与用户已有歌单高度一致的分类标准。',
-    '7. 若某首歌已有部分歌单（`existingPlaylists`），重点补齐其 `missingDimensions`。',
-    '',
-    '## 输出格式（严格 JSON，禁止输出多余解释文字）',
-    '返回 JSON 对象：',
-    '{"results":[{"id":"曲目id","playlists":["歌单名1","歌单名2"],"confidence":0.88,"reason":"简短中文理由(<=40字)","needsReview":false}]}',
-  ].join('\n');
-
-  // 严格脱敏：仅包含公开曲目元数据与相似历史样例
-  const payloadItems = items.map((entry, idx) => {
-    const f = entry.feature;
-    return {
-      id: entry.trackKey || String(idx + 1),
-      title: f.title || f.name,
-      artists: f.singers,
-      album: f.albumName,
-      bpm: f.bpm > 0 ? Math.round(f.bpm) : null,
-      publishDate: f.publishDate || null,
-      lang: f.detectedLang,
-      versionTags: f.versionTags,
-      rerecordSuspect: Boolean(f.isRerecordSuspect),
-      gameHint: Boolean(f.isGameAlbumHint),
-      albumIntro: f.albumIntro ? f.albumIntro.slice(0, 180) : '',
-      existingPlaylists: (entry.existingPlaylists || []).map((p) => p.name),
-      missingDimensions: entry.missingDimensions || [],
-      similarHistory: (entry.fewShotNeighbors || []).slice(0, 4).map((nb) => ({
-        name: nb.sample.feature.name,
-        bpm: nb.sample.feature.bpm > 0 ? Math.round(nb.sample.feature.bpm) : null,
-        playlists: nb.playlistNames,
-        manuallyConfirmed: !!nb.sample.manual,
-      })),
-    };
-  });
-
-  const userPrompt = `请对以下 ${payloadItems.length} 首歌曲进行精准分类，并严格按 JSON 格式返回结果：\n${JSON.stringify(payloadItems)}`;
-
-  return [
-    { role: 'system', content: systemPrompt },
-    { role: 'user', content: userPrompt },
-  ];
-}
-
-/**
- * 鲁棒解析大模型返回的 JSON 文本（兼容 ```json 代码块或前后杂文字）
- */
-function parseLlmClassificationJson(rawContent) {
-  const text = String(rawContent || '').trim();
-  if (!text) throw new Error('大模型返回内容为空');
-
-  const candidates = [text];
-  const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch) candidates.unshift(fenceMatch[1].trim());
-
-  const firstBrace = text.indexOf('{');
-  const lastBrace = text.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    candidates.push(text.slice(firstBrace, lastBrace + 1));
-  }
-
-  let parsed = null;
-  for (const cand of candidates) {
-    try {
-      parsed = JSON.parse(cand);
-      break;
-    } catch {
-      // try next
-    }
-  }
-  if (!parsed || typeof parsed !== 'object') {
-    throw new Error('无法解析大模型返回的 JSON 分类结果');
-  }
-
-  const list = Array.isArray(parsed) ? parsed : parsed.results || parsed.items || parsed.tracks;
-  if (!Array.isArray(list)) {
-    throw new Error('大模型返回 JSON 缺少 results 数组');
-  }
-
-  return list.map((item) => ({
-    id: String(item.id ?? item.trackKey ?? '').trim(),
-    playlists: Array.isArray(item.playlists) ? item.playlists.map((p) => String(p).trim()).filter(Boolean) : [],
-    confidence: Number.isFinite(Number(item.confidence))
-      ? Math.max(0, Math.min(1, Number(item.confidence)))
-      : 0.8,
-    reason: String(item.reason || '').trim().slice(0, 120),
-    needsReview: Boolean(item.needsReview),
-  }));
-}
-
-__exports.buildClassificationMessages = buildClassificationMessages;
-__exports.parseLlmClassificationJson = parseLlmClassificationJson;
-
-});
-
 __define("./classifier/llmClient.js", (__require, __exports) => {
 const { buildClassificationMessages, parseLlmClassificationJson } = __require("./classifier/promptBuilder.js");
 
@@ -2882,6 +2976,7 @@ class ClassificationOrchestrator {
     settings = {},
     onProgress = null,
     signal = null,
+    cache = null,
   }) {
     const enabledProfiles = (profiles || []).filter((p) => p.enabled !== false);
     const profileById = new Map(enabledProfiles.map((p) => [String(p.listId), p]));
@@ -2927,7 +3022,29 @@ class ClassificationOrchestrator {
     }
 
     // 决定哪些条目发给大模型（强规则命中的独占曲目可直接确定，其余全部交由大模型）
-    const toLlm = predictions.filter((p) => !['local-rule', 'manual-memory'].includes(p.source));
+    const toLlm = [];
+    const keys = new Map();
+    let cachedCount = 0;
+    for (const item of predictions) {
+      if (['local-rule', 'manual-memory'].includes(item.source)) continue;
+      if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
+      const key = cache && await cache.signature(llmProfile, item, enabledProfiles).catch(() => null);
+      const saved = key && cache.answers.get(key);
+      if (saved && saved.trackKey === item.trackKey && Number.isFinite(saved.confidence)) {
+        const checked = constrain(item, saved.playlists, enabledProfiles, this.localModel.corrections?.get(item.trackKey));
+        if (checked.valid && checked.listIds.length) {
+          item.selectedListIds = checked.listIds;
+          item.confidence = saved.confidence;
+          item.needsReview = Boolean(saved.needsReview);
+          item.source = 'llm-cache';
+          item.reasons = ['复用相同条件下的大模型分类'];
+          cachedCount++;
+          continue;
+        }
+      }
+      if (key) keys.set(item, key);
+      toLlm.push(item);
+    }
 
     let llmUsedCount = 0;
     const totalBatches = Math.ceil(toLlm.length / batchSize);
@@ -2954,6 +3071,7 @@ class ClassificationOrchestrator {
             item.source = llmProfile.providerType === 'ollama' ? 'local-llm' : 'cloud-llm';
             item.reasons = hit.reason ? [hit.reason] : ['大模型结合历史偏好推荐'];
             item.needsReview = hit.needsReview || (!checked.isExclusiveResult && checked.missingDimensions.length > 0);
+            if (checked.valid && keys.has(item)) cache.remember(keys.get(item), item);
             llmUsedCount++;
           }
         }
@@ -2972,7 +3090,7 @@ class ClassificationOrchestrator {
       item.selectedPlaylistNames = item.selectedListIds.map((id) => profileById.get(id)?.name || id);
     }
 
-    return { predictions, warnings, llmUsedCount, effectiveMode };
+    return { predictions, warnings, llmUsedCount, cachedCount, effectiveMode };
   }
 
   /**
@@ -3304,7 +3422,10 @@ async function executeSyncPlan({
     // 1. 执行前快照漂移与熔断二次校验（TOCTOU 防护）
     const userId = await kugouClient.getCurrentUserId(signal);
     const catalog = await kugouClient.getAllUserPlaylists(signal);
-    const { liked } = kugouClient.classifyOwnedPlaylists(catalog, userId, settings.prefix);
+    if (plan.userId && String(userId) !== String(plan.userId)) throw new Error('酷狗账号已切换，请重新扫描');
+    const { liked, aiPlaylists } = kugouClient.classifyOwnedPlaylists(catalog, userId, settings.prefix);
+    const owned = new Set(aiPlaylists.map((p) => p.listId));
+    if (involvedListIds.some((id) => !owned.has(id))) throw new Error('目标歌单已变化，请重新扫描');
     const freshLiked = await kugouClient.readPlaylistTracks(liked.listId, liked.name, signal);
     likedCountBefore = freshLiked.tracks.length;
     const likedKeySet = buildMatchKeySet(freshLiked.tracks);
@@ -3316,6 +3437,20 @@ async function executeSyncPlan({
         throw new Error(`执行前熔断拦截：${cb.reason}`);
       }
     }
+
+    // 独占专题在预览后也可能发生变化。执行前按最新曲目复核冲突。
+    const exclusiveTracks = [];
+    if (plan.removals?.some((it) => it.selected && it.reasonType === 'exclusive_conflict')) {
+      for (const list of aiPlaylists) {
+        const profile = profileById.get(list.listId);
+        if (profile?.isExclusive && profile.enabled !== false) {
+          const live = await kugouClient.readPlaylistTracks(list.listId, list.name, signal);
+          exclusiveTracks.push(...live.tracks);
+        }
+      }
+    }
+    const exclusiveSet = buildMatchKeySet(exclusiveTracks);
+    await db.invalidatePlaylists?.(involvedListIds);
 
     // 2. 阶段 A：先清理非红心 & 独占冲突
     const delBatchSize = Math.max(1, Number(settings.batchSizeDel || 40));
@@ -3332,7 +3467,8 @@ async function executeSyncPlan({
 
       const validItems = group.items.filter((it) => {
         const liveTrack = liveByFileId.get(String(it.fileId));
-        if (!liveTrack) return false;
+        if (!liveTrack || liveTrack.trackKey !== it.track.trackKey) return false;
+        if (it.reasonType === 'exclusive_conflict' && !hasTrackMatch(liveTrack, exclusiveSet)) return false;
         if (it.reasonType === 'unliked' && hasTrackMatch(liveTrack, likedKeySet)) {
           // 用户在预览后又补点了红心 -> 跳过删除！
           return false;
@@ -3524,6 +3660,7 @@ async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings }) {
   const maxMs = Number(settings.throttleMaxMs ?? 600);
 
   try {
+    await db.invalidatePlaylists?.(okItems.map((item) => item.listId));
     // 1. 反向恢复原 remove -> 重新 add 回对应歌单
     const toRestoreByList = new Map();
     const toUndoAddByList = new Map();
@@ -4075,6 +4212,7 @@ __exports.ConfigSync = ConfigSync;
 
 __define("./service.js", (__require, __exports) => {
 const { DEFAULT_LLM_PROFILE } = __require("./constants.js");
+const { ScanCache } = __require("./storage/scanCache.js");
 const { PluginDatabase } = __require("./storage/db.js");
 const { KugouClient } = __require("./kugou/client.js");
 const { computeSyncDiff } = __require("./kugou/diff.js");
@@ -4142,14 +4280,14 @@ class AiPlaylistSyncService {
   }
 
   /**
-   * 完整只读扫描：
+   * 只读扫描，完整模式跳过歌单与大模型推荐缓存：
    * 1. 拉取用户歌单与全部『我喜欢』/『【AI】』歌单曲目（校验 list_ver 一致性）
    * 2. 合并/初始化本地歌单画像（维度分组、独占开关、语义描述、置顶代表曲）
    * 3. 提取曲目特征（可选增量补齐专辑简介缓存）并用已分类歌曲训练本地模型
    * 4. 计算多维度 + 独占互斥 + 永久忽略 Diff
    * 5. 按所选模式（cloud / local）运行分类推荐
    */
-  async scanAndPreview(onStatus = null, signal = null) {
+  async scanAndPreview(onStatus = null, signal = null, { full = false } = {}) {
     const settings = await this.db.getSettings();
     this.kugou.updateSettings(settings);
 
@@ -4161,12 +4299,13 @@ class AiPlaylistSyncService {
     const { userId, liked, aiPlaylists, otherOwned } = await this.getPlaylistCatalog(settings.prefix, signal);
 
     report(`正在分页读取『我喜欢』(${liked.count} 首) 与 ${aiPlaylists.length} 张【AI】歌单...`);
-    const likedData = await this.kugou.readPlaylistTracks(liked.listId, liked.name, signal);
+    const cache = new ScanCache(this.db, userId, full);
+    const likedData = await cache.playlist(this.kugou, liked, signal);
     const aiLoaded = [];
     for (let i = 0; i < aiPlaylists.length; i++) {
       const p = aiPlaylists[i];
       report(`正在读取歌单 (${i + 1}/${aiPlaylists.length})：${p.name}...`);
-      const snap = await this.kugou.readPlaylistTracks(p.listId, p.name, signal);
+      const snap = await cache.playlist(this.kugou, p, signal);
       aiLoaded.push({
         ...p,
         listVer: snap.listVer,
@@ -4195,60 +4334,61 @@ class AiPlaylistSyncService {
       settings,
     });
 
-    // 加载缓存特征与专辑简介
-    const cachedFeatures = await this.db.getAllTrackFeatures();
-    const albumCache = await this.db.getAlbumCacheMap();
+    let classifyResult = { predictions: [], warnings: [], llmUsedCount: 0, effectiveMode: settings.classifierMode };
+    const featureMap = new Map();
+    let trainingDataset = [];
+    if (diff.toClassify.length) {
+      // 加载缓存特征与专辑简介
+      const cachedFeatures = await this.db.getAllTrackFeatures();
+      const albumCache = await this.db.getAlbumCacheMap();
 
-    // 增量补齐待分类歌曲的专辑简介（仅请求缺失的，速度极快）
-    if (settings.fetchAlbumIntro !== false && diff.toClassify.length > 0) {
-      const targetAlbumIds = diff.toClassify.map((x) => x.track.albumId).filter(Boolean);
-      const missingCount = [...new Set(targetAlbumIds.filter((id) => id !== '0' && !albumCache.has(String(id))))].length;
-      if (missingCount > 0) {
-        report(`正在补齐 ${missingCount} 张新增曲目所属专辑简介...`);
-        const fetched = await this.kugou.fetchAlbumIntros(targetAlbumIds, albumCache, null, signal);
-        if (fetched.length > 0) {
-          await this.db.upsertAlbumCacheBatch(fetched);
-          for (const a of fetched) albumCache.set(String(a.albumId), a);
+      // 增量补齐待分类歌曲的专辑简介（仅请求缺失的，速度极快）
+      if (settings.fetchAlbumIntro !== false) {
+        const targetAlbumIds = diff.toClassify.map((x) => x.track.albumId).filter(Boolean);
+        const missingCount = [...new Set(targetAlbumIds.filter((id) => id !== '0' && !albumCache.has(String(id))))].length;
+        if (missingCount > 0) {
+          report(`正在补齐 ${missingCount} 张新增曲目所属专辑简介...`);
+          const fetched = await this.kugou.fetchAlbumIntros(targetAlbumIds, albumCache, null, signal);
+          if (fetched.length > 0) {
+            await this.db.upsertAlbumCacheBatch(fetched);
+            for (const a of fetched) albumCache.set(String(a.albumId), a);
+          }
         }
       }
-    }
 
-    // 提取全量红心与 AI 歌单特征
-    report('正在提取曲目特征并构建本地画像模型...');
-    const featureMap = new Map();
-    const featuresToSave = [];
-    const allTracksMap = new Map();
-    for (const t of likedData.tracks) allTracksMap.set(t.trackKey, t);
-    for (const pl of aiLoaded) {
-      for (const t of pl.tracks) {
-        if (!allTracksMap.has(t.trackKey)) allTracksMap.set(t.trackKey, t);
+      // 提取全量红心与 AI 歌单特征
+      report('正在提取曲目特征并构建本地画像模型...');
+      const featuresToSave = [];
+      const allTracksMap = new Map();
+      for (const t of likedData.tracks) allTracksMap.set(t.trackKey, t);
+      for (const pl of aiLoaded) {
+        for (const t of pl.tracks) {
+          if (!allTracksMap.has(t.trackKey)) allTracksMap.set(t.trackKey, t);
+        }
       }
-    }
 
-    for (const t of allTracksMap.values()) {
-      const feat = extractTrackFeature(t, albumCache, cachedFeatures.get(t.trackKey));
-      featureMap.set(t.trackKey, feat);
-      if (!cachedFeatures.has(t.trackKey)) featuresToSave.push(feat);
-    }
-    if (featuresToSave.length > 0) {
-      await this.db.upsertTrackFeaturesBatch(featuresToSave);
-    }
+      for (const t of allTracksMap.values()) {
+        const feat = extractTrackFeature(t, albumCache, cachedFeatures.get(t.trackKey));
+        featureMap.set(t.trackKey, feat);
+        if (!cachedFeatures.has(t.trackKey)) featuresToSave.push(feat);
+      }
+      if (featuresToSave.length > 0) {
+        await this.db.upsertTrackFeaturesBatch(featuresToSave);
+      }
 
-    // 训练本地模型（供本地分类与大模型 Few-shot 检索）
-    const feedback = await this.db.getRecentFeedback();
-    const trainingDataset = buildTrainingDataset(likedData.tracks, aiLoaded, featureMap, feedback);
-    this.localModel.fit(trainingDataset, profiles);
+      // 训练本地模型（供本地分类与大模型 Few-shot 检索）
+      const feedback = await this.db.getRecentFeedback();
+      trainingDataset = buildTrainingDataset(likedData.tracks, aiLoaded, featureMap, feedback);
+      this.localModel.fit(trainingDataset, profiles);
 
-    // 分类推荐
-    const classifyEntries = diff.toClassify.map((item) => ({
-      ...item,
-      feature: featureMap.get(item.track.trackKey),
-    }));
+      // 分类推荐
+      const classifyEntries = diff.toClassify.map((item) => ({
+        ...item,
+        feature: featureMap.get(item.track.trackKey),
+      }));
 
-    const llmProfile = await this.getActiveLlmProfile(settings);
-    let classifyResult = { predictions: [], warnings: [], llmUsedCount: 0, effectiveMode: settings.classifierMode };
-
-    if (classifyEntries.length > 0) {
+      const llmProfile = await this.getActiveLlmProfile(settings);
+      if (settings.classifierMode !== 'local') await cache.loadAnswers();
       const modeLabel = settings.classifierMode === 'local' ? '纯本地离线模式' : '大模型 AI 模式';
       report(`正在为 ${classifyEntries.length} 首曲目生成分类推荐（${modeLabel}）...`);
       classifyResult = await this.orchestrator.classifyTracks({
@@ -4261,8 +4401,11 @@ class AiPlaylistSyncService {
           report(`正在调用大模型分类：第 ${batchNo}/${totalBatches} 批...`);
         },
         signal,
+        cache,
       });
     }
+
+    if (full || classifyResult.llmUsedCount) await cache.saveAnswers();
 
     // 检测 EchoMusic 宿主「刚点红心立刻取消导致本地变灰但云端残留」的残留曲目
     const playlistStore = this.ctx.stores?.playlist;
@@ -4300,6 +4443,9 @@ class AiPlaylistSyncService {
 
     this.lastSnapshot = {
       scannedAt: Date.now(),
+      full,
+      cachedPlaylistCount: cache.hits,
+      cachedPredictionCount: classifyResult.cachedCount || 0,
       userId,
       playlistGroups: { ...settings.playlistGroups },
       ruleVersion: JSON.stringify(settings.playlistRules || {}),
@@ -4328,11 +4474,19 @@ class AiPlaylistSyncService {
     const settings = await this.db.getSettings();
     this.checkPreviewGroups(settings);
     const llmProfile = await this.getActiveLlmProfile(settings);
-    return this.orchestrator.reclassifySelectedWithLlm({
+    const result = await this.orchestrator.reclassifySelectedWithLlm({
       items,
       profiles: this.lastSnapshot.profiles,
       llmProfile,
     });
+    if (result.updated) {
+      const cache = new ScanCache(this.db, this.lastSnapshot.userId);
+      await cache.loadAnswers();
+      const selected = new Set(items.map((p) => p.trackKey));
+      for (const [key, value] of cache.answers) if (selected.has(value.trackKey)) cache.answers.delete(key);
+      await cache.saveAnswers();
+    }
+    return result;
   }
 
   /**
@@ -4342,6 +4496,7 @@ class AiPlaylistSyncService {
     if (!this.lastSnapshot?.liked?.listId) throw new Error('请先执行扫描');
     if (!track?.fileId) throw new Error('缺少有效的云端 fileId，无法删除');
     const likedListId = this.lastSnapshot.liked.listId;
+    await this.db.invalidatePlaylists([likedListId]);
     await this.kugou.deleteTracksRaw(likedListId, [track.fileId]);
 
     // 同步清理当前预览快照和宿主内存状态
@@ -4410,6 +4565,7 @@ class AiPlaylistSyncService {
     }
 
     const plan = {
+      userId: snap.userId,
       likedCountBefore: snap.liked.tracks.length,
       removals: snap.diff.circuitBreaker.tripped ? [] : snap.diff.allRemovals,
       additions: [...addMap.values()],
@@ -4628,6 +4784,7 @@ function formatTime(ts) {
 function sourceBadgeLabel(source) {
   if (source === 'manual-memory') return '历史偏好';
   if (source === 'manual') return '手动调整';
+  if (source === 'llm-cache') return 'AI 缓存';
   if (source === 'cloud-llm') return '云端 AI';
   if (source === 'local-llm') return '本机 AI';
   if (source === 'local-rule') return '规则';
@@ -4681,7 +4838,7 @@ function createMainPage(ctx, service, { openSettings }) {
       onMounted(loadInitial);
 
       // ---------- 核心：一键整理（扫描差异 → 展示预览 → 确认后后台执行） ----------
-      const handleScanPreview = async () => {
+      const handleScanPreview = async (full = false) => {
         busy.value = true;
         organizeReport.value = null;
         previewOpen.value = false;
@@ -4691,7 +4848,7 @@ function createMainPage(ctx, service, { openSettings }) {
           currentMode.value = s.classifierMode || 'cloud';
           const res = await service.scanAndPreview((msg) => {
             statusText.value = msg;
-          });
+          }, null, { full });
           snapshot.value = res;
           if (res.diff.allRemovals.length === 0 && res.predictions.length === 0) {
             previewOpen.value = false;
@@ -4865,11 +5022,21 @@ function createMainPage(ctx, service, { openSettings }) {
                 {
                   class: 'aips-btn aips-btn-primary aips-btn-hero',
                   disabled: busy.value,
-                  onClick: handleScanPreview,
+                  onClick: () => handleScanPreview(false),
                 },
                 busy.value ? '正在扫描与分类...' : '一键整理歌单'
               ),
+              h('button', {
+                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value,
+                title: '重新读取全部歌单，为待分类曲目重新生成推荐',
+                onClick: () => handleScanPreview(true),
+              }, '完整扫描'),
             ]),
+            !busy.value && (previewOpen.value || rep?.status === 'noop') &&
+              (snapshot.value?.cachedPlaylistCount || snapshot.value?.cachedPredictionCount)
+              ? h('div', { class: 'aips-text-xs aips-muted aips-mt-12' },
+                  `本次复用 ${snapshot.value.cachedPlaylistCount} 张歌单 · ${snapshot.value.cachedPredictionCount} 首 AI 推荐`)
+              : null,
             statusText.value
               ? h('div', { class: 'aips-status-line aips-mt-12' }, statusText.value)
               : lastRun && !rep
