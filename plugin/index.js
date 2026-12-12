@@ -798,7 +798,7 @@ class PluginDatabase {
 
   async createSyncRun(run) {
     await this._ensureOpen();
-    await this.db.run(
+    const result = await this.db.run(
       `INSERT INTO sync_runs (
         run_id, started_at, finished_at, status, liked_count_before, liked_count_after,
         planned_remove, actual_remove, planned_add, actual_add, summary_json, error
@@ -818,11 +818,12 @@ class PluginDatabase {
         String(run.error || ''),
       ]
     );
+    if (!result?.ok) throw new Error('创建整理记录失败，已停止同步');
   }
 
   async finishSyncRun(runId, patch) {
     await this._ensureOpen();
-    await this.db.run(
+    const result = await this.db.run(
       `UPDATE sync_runs SET
         finished_at = ?, status = ?, liked_count_after = ?,
         actual_remove = ?, actual_add = ?, summary_json = ?, error = ?
@@ -838,9 +839,10 @@ class PluginDatabase {
         runId,
       ]
     );
+    if (!result?.ok) throw new Error('保存整理结果失败，请检查本机存储');
   }
 
-  async appendSyncRunItems(items) {
+  async appendSyncRunItems(items, { updateCounts = false } = {}) {
     if (!items.length) return;
     const now = Date.now();
     const stmts = items.map((item) => ({
@@ -858,6 +860,14 @@ class PluginDatabase {
         now,
       ],
     }));
+    if (updateCounts) {
+      // 计数和变动明细一起提交，任务中途退出也能在历史页找到可撤销项。
+      const count = (action) => items.filter((i) => i.action === action && i.status === 'ok').length;
+      stmts.push({
+        sql: 'UPDATE sync_runs SET actual_add = actual_add + ?, actual_remove = actual_remove + ? WHERE run_id = ?',
+        params: [count('add'), count('remove'), items[0].runId],
+      });
+    }
     await this._execTxChunked(stmts);
   }
 
@@ -2596,6 +2606,7 @@ class LlmClient {
         method,
         headers,
         ...(body !== undefined ? { body } : {}),
+        ...(headers.Authorization ? { maxRedirects: 0 } : {}),
         responseType: 'text',
         timeoutMs,
         signal,
@@ -2615,6 +2626,7 @@ class LlmClient {
         method,
         headers,
         ...(body !== undefined ? { body } : {}),
+        ...(headers.Authorization ? { redirect: 'error' } : {}),
         signal: controller.signal,
       });
       return {
@@ -3074,35 +3086,24 @@ async function safeAddTracksToPlaylist({
   signal,
   onBatchProgress,
 }) {
-  let limit = Math.max(1, Number(settings.batchSizeAdd || 35));
+  let limit = Math.max(1, Math.floor(Number(settings.batchSizeAdd)) || 35);
   const minMs = Number(settings.throttleMinMs ?? 300);
   const maxMs = Number(settings.throttleMaxMs ?? 600);
 
   const succeeded = [];
   const failed = [];
-  const skippedKeys = new Set();
-  const maxPasses = Math.ceil(tracksToAdd.length / 5) + 12;
-
-  for (let pass = 0; pass < maxPasses; pass++) {
+  // 每轮要么缩小批量，要么将至少一首从待处理列表移出。降级为单首后也必须处理到末尾。
+  let pending = tracksToAdd;
+  while (pending.length) {
     if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
 
     const beforeSnap = await kugouClient.readPlaylistTracks(listId, listName, signal);
     const existingSet = buildMatchKeySet(beforeSnap.tracks);
 
-    const remaining = tracksToAdd.filter((t) => {
-      if (skippedKeys.has(t.trackKey)) return false;
-      if (hasTrackMatch(t, existingSet)) return false;
-      // TOCTOU 防护：仅添加仍在最新『我喜欢』中的歌曲
-      if (likedKeySet && !hasTrackMatch(t, likedKeySet)) {
-        skippedKeys.add(t.trackKey);
-        return false;
-      }
-      return true;
-    });
+    pending = pending.filter((t) => !hasTrackMatch(t, existingSet) && (!likedKeySet || hasTrackMatch(t, likedKeySet)));
+    if (!pending.length) break;
 
-    if (remaining.length === 0) break;
-
-    const batch = remaining.slice(0, limit);
+    const batch = pending.slice(0, limit);
     let reqError = '';
     try {
       await kugouClient.addTracksRaw(listId, batch, signal);
@@ -3116,29 +3117,27 @@ async function safeAddTracksToPlaylist({
 
     // 写后实读核对
     const afterSnap = await kugouClient.readPlaylistTracks(listId, listName, signal);
-    const orderCheck = verifyRelativeOrderPreserved(beforeSnap.tracks, afterSnap.tracks);
-    if (!orderCheck.preserved) {
-      throw new Error(`歌单『${listName}』原有曲目相对顺序发生异常变化，已安全停止写入`);
-    }
-
     const afterSet = buildMatchKeySet(afterSnap.tracks);
     const accepted = batch.filter((t) => hasTrackMatch(t, afterSet));
-    for (const t of accepted) succeeded.push(t);
-
-    if (onBatchProgress) {
-      onBatchProgress({ listName, addedSoFar: succeeded.length, total: tracksToAdd.length });
+    const rejected = [];
+    if (accepted.length) {
+      succeeded.push(...accepted);
+      pending = pending.filter((t) => !hasTrackMatch(t, afterSet));
+    } else if (batch.length > 1) {
+      limit = Math.floor(batch.length / 2);
+    } else {
+      const failure = { track: batch[0], error: reqError || '服务端未接收该曲目' };
+      rejected.push(failure);
+      failed.push(failure);
+      pending = pending.slice(1);
     }
 
-    if (accepted.length === 0) {
-      if (batch.length > 1) {
-        // 二分降级隔离坏曲
-        limit = Math.max(1, Math.floor(batch.length / 2));
-        continue;
-      }
-      // 单首仍失败：记录失败并跳过该首，不阻塞其余曲目
-      const bad = batch[0];
-      skippedKeys.add(bad.trackKey);
-      failed.push({ track: bad, error: reqError || '服务端未接收该曲目' });
+    // 即使本轮发现顺序异常或下一轮请求中止，也先保存已经实读确认的增量。
+    if (accepted.length || rejected.length) {
+      await onBatchProgress?.({ listName, addedSoFar: succeeded.length, total: tracksToAdd.length, accepted, rejected });
+    }
+    if (!verifyRelativeOrderPreserved(beforeSnap.tracks, afterSnap.tracks).preserved) {
+      throw new Error(`歌单『${listName}』原有曲目相对顺序发生异常变化，已安全停止写入`);
     }
   }
 
@@ -3217,12 +3216,23 @@ async function executeSyncPlan({
 
   const signal = taskHandle.signal;
   const runItemsLog = [];
-  let itemsSaved = false;
+  let savedThrough = 0;
   let actualRemove = 0;
   let actualAdd = 0;
   let completedOps = 0;
   let likedCountBefore = 0;
   let likedCountAfter = 0;
+
+  // 每次只提交未保存的明细，异常收尾时不会重复写入已经成功的批次。
+  const saveProgress = async () => {
+    // 数据库每 400 条语句分事务，留一条语句在同一事务中更新批次计数。
+    const itemLimit = 399;
+    while (savedThrough < runItemsLog.length) {
+      const rows = runItemsLog.slice(savedThrough, savedThrough + itemLimit);
+      await db.appendSyncRunItems(rows, { updateCounts: true });
+      savedThrough += rows.length;
+    }
+  };
 
   const updateTaskItem = (listId, patch) => {
     const idx = taskItems.findIndex((i) => i.id === `pl:${listId}`);
@@ -3234,17 +3244,16 @@ async function executeSyncPlan({
     });
   };
 
-  await db.createSyncRun({
-    runId,
-    startedAt: Date.now(),
-    status: 'running',
-    likedCountBefore: plan.likedCountBefore || 0,
-    plannedRemove: plannedRemoveCount,
-    plannedAdd: plannedAddCount,
-    summary: { playlists: involvedListIds.length },
-  });
-
   try {
+    await db.createSyncRun({
+      runId,
+      startedAt: Date.now(),
+      status: 'running',
+      likedCountBefore: plan.likedCountBefore || 0,
+      plannedRemove: plannedRemoveCount,
+      plannedAdd: plannedAddCount,
+      summary: { playlists: involvedListIds.length },
+    });
     // 0. 写入永久忽略清单（立即本地持久化）
     for (const ign of plan.ignoreEntries || []) {
       await db.addIgnoredTrack(ign.track, ign.reason || '用户标记仅留我喜欢');
@@ -3253,6 +3262,8 @@ async function executeSyncPlan({
         trackKey: ign.track.trackKey, track: ign.track, status: 'ok',
       });
     }
+
+    await saveProgress();
 
     // 1. 执行前快照漂移与熔断二次校验（TOCTOU 防护）
     const userId = await kugouClient.getCurrentUserId(signal);
@@ -3331,6 +3342,7 @@ async function executeSyncPlan({
           throw err;
         }
 
+        await saveProgress();
         updateTaskItem(listId, { status: 'running', detail: `已清理 ${Math.min(i + chunk.length, validItems.length)}/${validItems.length}` });
         if (i + delBatchSize < validItems.length) {
           await sleepAbortable(randomJitter(minMs, maxMs), signal);
@@ -3356,39 +3368,21 @@ async function executeSyncPlan({
         likedKeySet,
         settings,
         signal,
-        onBatchProgress: ({ addedSoFar, total }) => {
+        onBatchProgress: async ({ accepted, rejected, addedSoFar, total }) => {
+          actualAdd += accepted.length;
+          completedOps += accepted.length + rejected.length;
+          const base = { runId, action: 'add', listId, listName: group.listName };
+          for (const track of accepted) {
+            runItemsLog.push({ ...base, trackKey: track.trackKey, track, status: 'ok', error: '' });
+          }
+          for (const { track, error } of rejected) {
+            failedAdds.push({ listName: group.listName, track, error });
+            runItemsLog.push({ ...base, trackKey: track.trackKey, track, status: 'failed', error });
+          }
+          await saveProgress();
           updateTaskItem(listId, { status: 'running', detail: `新增入库 ${addedSoFar}/${total}` });
         },
       });
-
-      actualAdd += succeeded.length;
-      completedOps += succeeded.length + failed.length;
-
-      for (const t of succeeded) {
-        runItemsLog.push({
-          runId,
-          action: 'add',
-          listId,
-          listName: group.listName,
-          trackKey: t.trackKey,
-          track: t,
-          status: 'ok',
-          error: '',
-        });
-      }
-      for (const f of failed) {
-        failedAdds.push({ listName: group.listName, ...f });
-        runItemsLog.push({
-          runId,
-          action: 'add',
-          listId,
-          listName: group.listName,
-          trackKey: f.track.trackKey,
-          track: f.track,
-          status: 'failed',
-          error: f.error,
-        });
-      }
 
       // 置顶曲目顺序保护（如年代歌单开头代表曲）
       const prof = profileById.get(listId);
@@ -3417,8 +3411,6 @@ async function executeSyncPlan({
     if (plan.feedbackEntries?.length) {
       await db.recordUserFeedbackBatch(plan.feedbackEntries);
     }
-    await db.appendSyncRunItems(runItemsLog);
-    itemsSaved = true;
 
     likedCountAfter = likedCountBefore;
     await db.setLastLikedCount(likedCountAfter);
@@ -3436,22 +3428,22 @@ async function executeSyncPlan({
       actualRemove,
       actualAdd,
       summary,
-      error: failedAdds.length ? `${failedAdds.length} 首曲目入库失败` : '',
+      error: failedAdds.length ? `${failedAdds.length} 条新增失败` : '',
     });
 
-    taskHandle.finish('completed', {
+    taskHandle.finish(failedAdds.length ? 'error' : 'completed', {
       progress: 100,
-      subtitle: `同步完成：清理 ${actualRemove} 条，新增 ${actualAdd} 条${failedAdds.length ? `，失败 ${failedAdds.length} 条` : ''}`,
+      subtitle: `${failedAdds.length ? '部分完成' : '同步完成'}：清理 ${actualRemove} 条，新增 ${actualAdd} 条${failedAdds.length ? `，失败 ${failedAdds.length} 条` : ''}`,
       items: taskItems,
       actions: onNavigateDetail
         ? [{ id: 'detail', label: '查看结果', variant: 'ghost', closePanel: true, onClick: onNavigateDetail }]
         : [],
     });
 
-    return { ok: true, runId, actualRemove, actualAdd, failedAdds, items: runItemsLog };
+    return { ok: !failedAdds.length, runId, actualRemove, actualAdd, failedAdds, items: runItemsLog };
   } catch (err) {
     const isAborted = err?.name === 'AbortError' || signal.aborted;
-    if (!itemsSaved) await db.appendSyncRunItems(runItemsLog).catch(() => {});
+    await saveProgress().catch(() => {});
     await db.finishSyncRun(runId, {
       status: isAborted ? 'aborted' : 'error',
       likedCountAfter: likedCountBefore,
@@ -3511,7 +3503,7 @@ async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings }) {
 
     for (const [listId, group] of toRestoreByList) {
       if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
-      const { succeeded } = await safeAddTracksToPlaylist({
+      const { succeeded, failed } = await safeAddTracksToPlaylist({
         kugouClient,
         listId,
         listName: group.listName,
@@ -3521,6 +3513,9 @@ async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings }) {
         signal,
       });
       restoredAdd += succeeded.length;
+      if (failed.length) {
+        throw new Error(`撤销未完成，已恢复 ${restoredAdd} 首。歌单『${group.listName}』有 ${failed.length} 首未能加回，已停止后续操作。${failed[0].error}`);
+      }
     }
 
     // 2. 反向撤销原 add -> 从对应歌单删掉对应曲目
@@ -4588,7 +4583,7 @@ function createMainPage(ctx, service, { openSettings }) {
                       h('div', { class: 'aips-row-gap' }, [
                         h('input', {
                           type: 'checkbox',
-                          checked: rm.selected,
+                          checked: !snap.diff.circuitBreaker.tripped && rm.selected,
                           disabled: snap.diff.circuitBreaker.tripped,
                           onChange: (e) => (rm.selected = e.target.checked),
                         }),
@@ -4990,8 +4985,12 @@ class ConfigSync {
     const local = await readLocal(this.db);
     const source = upload ? local : remote;
     const target = upload ? remote : local;
-    const wouldClearKeys = !!source.models && !source.models.profiles.some((p) => p.apiKey) &&
-      !!target.models?.profiles.some((p) => p.apiKey);
+    // 按方案 ID 比对，另一套方案有密钥并不能保护本方案。缺失的方案也会被整体替换掉。
+    const incomingKeys = new Set(source.models?.profiles.filter((p) => p.apiKey.trim()).map((p) => p.id));
+    const keysAtRisk = source.models && target.models
+      ? target.models.profiles.filter((p) => p.apiKey.trim() && !incomingKeys.has(p.id)).length
+      : 0;
+    const wouldClearKeys = keysAtRisk > 0;
     const defaults = {
       models: !!source.models && !wouldClearKeys && local.models.profiles.length <= 100,
       // 新设备上的空分组不应默认清空另一端的手动设置。
@@ -5001,7 +5000,7 @@ class ConfigSync {
     };
     return {
       upload, creating: !prior, updatedAt: file?.updatedAt, local: summary(local), remote: summary(remote),
-      defaults, wouldClearKeys,
+      defaults, wouldClearKeys, keysAtRisk,
       apply: async (selection, confirmation) => {
         if (!prior && confirmation !== phrase) throw new SyncError('两次输入的同步口令不一致');
         const keys = SECTIONS.filter((key) => selection[key] && Object.hasOwn(source, key));
@@ -5197,7 +5196,8 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
         ])),
       ]),
       plan.wouldClearKeys ? h('div', { class: 'aips-text-danger', role: 'alert' },
-        '来源方案没有 API Key。勾选模型方案将清除' + (upload ? '云端' : '本机') + '已有的密钥。') : null,
+        '勾选模型方案会清除' + (upload ? '云端' : '本机') + ' ' + plan.keysAtRisk +
+        ' 个方案的 API Key。来源中缺少对应方案或密钥，已默认取消勾选。') : null,
       hint((creating ? '只上传勾选的项目。' : '勾选的项目将整体替换' + (upload ? '云端' : '本机') + '对应配置，未选项目保留。') +
         (selection.models ? '模型方案含 API Key 和接口地址。' : '') +
         (selection.ignoredTracks ? '忽略清单包含歌曲名称。' : '')),
@@ -5396,11 +5396,24 @@ function createSettingsPanel(ctx, service) {
         return selectProfile(profiles.value[0].id);
       };
 
+      const setModelAddress = (profile, address) => {
+        const normalized = (s) => s.trim().replace(/\/+$/, '');
+        if (normalized(profile.baseUrl) !== normalized(address)) {
+          resetConnection();
+          if (profile.apiKey) {
+            profile.apiKey = '';
+            ctx.toast.info('API 地址已更改，已清空旧密钥。请按需填写新密钥。');
+          }
+        }
+        profile.baseUrl = address;
+      };
+
       const applyPreset = (name) => {
-        resetConnection();
         const preset = PROVIDERS[name];
-        if (active.value.baseUrl !== preset.baseUrl) active.value.apiKey = '';
-        Object.assign(active.value, preset, { providerType: name === 'Ollama' ? 'ollama' : 'openai-compatible' });
+        setModelAddress(active.value, preset.baseUrl);
+        active.value.model = preset.model;
+        active.value.providerType = name === 'Ollama' ? 'ollama' : 'openai-compatible';
+        testResult.value = null;
       };
 
       const fetchModels = async () => {
@@ -5496,9 +5509,9 @@ function createSettingsPanel(ctx, service) {
         const field = (key, label, placeholder, extra = {}) => h('input', {
           class: 'aips-input', 'aria-label': label, value: profile[key], placeholder, spellcheck: false,
           onInput: (e) => {
+            if (key === 'baseUrl') return setModelAddress(profile, e.target.value);
             profile[key] = e.target.value;
             if (key !== 'name') testResult.value = null;
-            if (key === 'baseUrl') remoteModels.value = [];
           },
           ...extra,
         });

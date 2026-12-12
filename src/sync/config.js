@@ -133,8 +133,12 @@ export class ConfigSync {
     const local = await readLocal(this.db);
     const source = upload ? local : remote;
     const target = upload ? remote : local;
-    const wouldClearKeys = !!source.models && !source.models.profiles.some((p) => p.apiKey) &&
-      !!target.models?.profiles.some((p) => p.apiKey);
+    // 按方案 ID 比对，另一套方案有密钥并不能保护本方案。缺失的方案也会被整体替换掉。
+    const incomingKeys = new Set(source.models?.profiles.filter((p) => p.apiKey.trim()).map((p) => p.id));
+    const keysAtRisk = source.models && target.models
+      ? target.models.profiles.filter((p) => p.apiKey.trim() && !incomingKeys.has(p.id)).length
+      : 0;
+    const wouldClearKeys = keysAtRisk > 0;
     const defaults = {
       models: !!source.models && !wouldClearKeys && local.models.profiles.length <= 100,
       // 新设备上的空分组不应默认清空另一端的手动设置。
@@ -144,7 +148,7 @@ export class ConfigSync {
     };
     return {
       upload, creating: !prior, updatedAt: file?.updatedAt, local: summary(local), remote: summary(remote),
-      defaults, wouldClearKeys,
+      defaults, wouldClearKeys, keysAtRisk,
       apply: async (selection, confirmation) => {
         if (!prior && confirmation !== phrase) throw new SyncError('两次输入的同步口令不一致');
         const keys = SECTIONS.filter((key) => selection[key] && Object.hasOwn(source, key));

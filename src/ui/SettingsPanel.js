@@ -167,11 +167,24 @@ export function createSettingsPanel(ctx, service) {
         return selectProfile(profiles.value[0].id);
       };
 
+      const setModelAddress = (profile, address) => {
+        const normalized = (s) => s.trim().replace(/\/+$/, '');
+        if (normalized(profile.baseUrl) !== normalized(address)) {
+          resetConnection();
+          if (profile.apiKey) {
+            profile.apiKey = '';
+            ctx.toast.info('API 地址已更改，已清空旧密钥。请按需填写新密钥。');
+          }
+        }
+        profile.baseUrl = address;
+      };
+
       const applyPreset = (name) => {
-        resetConnection();
         const preset = PROVIDERS[name];
-        if (active.value.baseUrl !== preset.baseUrl) active.value.apiKey = '';
-        Object.assign(active.value, preset, { providerType: name === 'Ollama' ? 'ollama' : 'openai-compatible' });
+        setModelAddress(active.value, preset.baseUrl);
+        active.value.model = preset.model;
+        active.value.providerType = name === 'Ollama' ? 'ollama' : 'openai-compatible';
+        testResult.value = null;
       };
 
       const fetchModels = async () => {
@@ -267,9 +280,9 @@ export function createSettingsPanel(ctx, service) {
         const field = (key, label, placeholder, extra = {}) => h('input', {
           class: 'aips-input', 'aria-label': label, value: profile[key], placeholder, spellcheck: false,
           onInput: (e) => {
+            if (key === 'baseUrl') return setModelAddress(profile, e.target.value);
             profile[key] = e.target.value;
             if (key !== 'name') testResult.value = null;
-            if (key === 'baseUrl') remoteModels.value = [];
           },
           ...extra,
         });

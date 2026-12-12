@@ -2,32 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createMainPage } from '../src/ui/MainPage.js';
 import { createRunDetails } from '../src/ui/RunDetails.js';
-
-function mount(setup) {
-  let mounted;
-  const vue = {
-    defineComponent: (c) => c,
-    ref: (value) => ({ value }),
-    computed: (get) => ({ get value() { return get(); } }),
-    onMounted: (callback) => { mounted = callback; },
-    h: (tag, props, children) => ({ tag, props, children }),
-  };
-  const render = setup(vue);
-  return { render, mounted };
-}
+import { mount, nodes, text } from './ui-fixture.mjs';
 
 function mountDetails(getSyncRunItems, run = { runId: 'first' }) {
   return mount((vue) => createRunDetails({ vue }, { getSyncRunItems }).setup({ run }));
-}
-
-function nodes(tree) {
-  if (!tree) return [];
-  if (Array.isArray(tree)) return tree.flatMap(nodes);
-  return [tree, ...nodes(tree.children)];
-}
-
-function text(tree) {
-  return nodes(tree).filter((x) => typeof x === 'string').join(' ');
 }
 
 test('同曲不同歌单合并展示，失败原因单列，搜索跨页并重置页码', async () => {

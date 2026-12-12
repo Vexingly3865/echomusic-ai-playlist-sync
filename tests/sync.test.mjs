@@ -60,6 +60,116 @@ function rawTrack(id) {
   return { name: '歌手 - 曲目' + id, fileid: id, mixsongid: 100 + id, hash: 'HASH' + id };
 }
 
+function addPlan({ ctx, service, lists }, ids, batchSizeAdd = 35) {
+  lists[1].ids = ids;
+  lists[2].ids = [];
+  const tracks = ids.map((id) => normalizeRemoteTrack(rawTrack(id)));
+  return {
+    ctx, db: service.db, kugouClient: service.kugou,
+    settings: { batchSizeAdd, throttleMinMs: 0, throttleMaxMs: 0 },
+    plan: { additions: [{ listId: '2', listName: lists[2].name, tracks }] },
+  };
+}
+
+test('批量请求降级为单首后，35 首都经过写后核对，成功明细不重复', async (t) => {
+  const f = await fixture(t);
+  const ids = Array.from({ length: 35 }, (_, i) => i + 1);
+  const args = addPlan(f, ids);
+  f.service.kugou.addTracksRaw = async (id, tracks) => {
+    if (tracks.length > 1) throw new Error('只接收单首');
+    f.lists[id].ids.push(tracks[0].fileId);
+  };
+  const result = await executeSyncPlan(args);
+  assert.deepEqual(f.lists[2].ids, ids);
+  assert.equal(result.actualAdd, 35);
+  assert.deepEqual(result.failedAdds, []);
+  const [run] = await args.db.getSyncRuns();
+  assert.equal(run.actualAdd, 35);
+  assert.equal(run.status, 'completed');
+  assert.deepEqual((await args.db.getSyncRunItems(run.runId)).map((i) => i.track.fileId), ids);
+});
+
+test('服务端部分接收时继续处理余项，单首被拒绝后仍处理后续歌曲', async (t) => {
+  const f = await fixture(t);
+  const args = addPlan(f, [1, 2, 3, 4]);
+  f.service.kugou.addTracksRaw = async (id, tracks) => {
+    if (tracks[0].fileId !== 2) f.lists[id].ids.push(tracks[0].fileId);
+  };
+  const result = await executeSyncPlan(args);
+  assert.equal(result.ok, false);
+  assert.deepEqual(f.lists[2].ids, [1, 3, 4]);
+  assert.equal(result.actualAdd, 3);
+  assert.deepEqual(result.failedAdds.map((f) => f.track.fileId), [2]);
+  const [run] = await args.db.getSyncRuns();
+  assert.equal(run.status, 'partial');
+  assert.equal(run.actualAdd, 3);
+  assert.deepEqual(f.tasks, ['error']);
+  const items = await args.db.getSyncRunItems(run.runId);
+  assert.deepEqual(items.map((i) => i.status), ['ok', 'failed', 'ok', 'ok']);
+});
+
+for (const interrupted of ['限流', '取消']) {
+  test('后续写入遇到' + interrupted + '，前 5 首已落库并可从历史记录撤销', async (t) => {
+    const f = await fixture(t);
+    const args = addPlan(f, [1, 2, 3, 4, 5, 6, 7], 5);
+    f.lists[2].ids.push(10);
+    let during;
+    f.service.kugou.addTracksRaw = async (id, tracks) => {
+      if (tracks.length === 5) {
+        f.lists[id].ids.push(...tracks.map((track) => track.fileId));
+        return;
+      }
+      const [run] = await args.db.getSyncRuns();
+      during = [run.status, run.actualAdd, (await args.db.getSyncRunItems(run.runId)).length];
+      if (interrupted === '取消') throw new DOMException('取消', 'AbortError');
+      throw new Error('429 限流');
+    };
+    await assert.rejects(executeSyncPlan(args), /限流|取消/);
+    assert.deepEqual(during, ['running', 5, 5]);
+    const [run] = await args.db.getSyncRuns();
+    assert.equal(run.actualAdd, 5);
+    assert.equal(run.status, interrupted === '取消' ? 'aborted' : 'error');
+    const items = await args.db.getSyncRunItems(run.runId);
+    assert.deepEqual(items.map((i) => i.track.fileId), [1, 2, 3, 4, 5]);
+    f.ctx.kugou.playlist.deletePlaylistTrack = (id, files) => {
+      const removed = files.split(',').map(Number);
+      f.lists[id].ids = f.lists[id].ids.filter((n) => !removed.includes(n));
+      return { status: 1 };
+    };
+    assert.equal((await f.service.rollbackRun(run.runId)).revertedRemove, 5);
+    assert.deepEqual(f.lists[2].ids, [10]);
+  });
+}
+
+test('撤销部分加回失败时停止后续删除，重试时跳过已恢复的歌曲', async (t) => {
+  const { service, ctx, lists, tasks } = await fixture(t);
+  const settings = { throttleMinMs: 0, throttleMaxMs: 0 };
+  await service.db.saveSettings(settings);
+  await service.db.appendSyncRunItems([5, 6, 1].map((id) => {
+    const track = normalizeRemoteTrack(rawTrack(id));
+    return { runId: 'undo', action: id === 1 ? 'add' : 'remove', track, trackKey: track.trackKey,
+      listId: '2', listName: lists[2].name, status: 'ok' };
+  }));
+  let allowAll = false;
+  service.kugou.addTracksRaw = async (id, batch) => {
+    for (const track of batch) {
+      if (allowAll || track.fileId === 5) lists[id].ids.push(track.fileId);
+    }
+  };
+  ctx.kugou.playlist.deletePlaylistTrack = (id, files) => {
+    lists[id].ids = lists[id].ids.filter((n) => n !== Number(files));
+    return { status: 1 };
+  };
+  await assert.rejects(service.rollbackRun('undo'), /撤销未完成.*已恢复 1 首.*1 首未能加回/);
+  assert.deepEqual(tasks, ['error']);
+  assert.deepEqual(lists[2].ids, [1, 2, 3, 5]);
+  allowAll = true;
+  const retried = await service.rollbackRun('undo');
+  assert.equal(retried.restoredAdd, 1);
+  assert.deepEqual(lists[2].ids, [2, 3, 5, 6]);
+  assert.deepEqual(tasks, ['error', 'completed']);
+});
+
 test('手动分组优先，改名后仍控制本地补维、AI 提示与独占冲突，恢复自动后重新推断', async (t) => {
   const { service, lists } = await fixture(t);
   const playlistGroups = { 2: 'era', 3: 'scene', 4: 'exclusive' };

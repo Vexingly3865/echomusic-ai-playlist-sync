@@ -25,6 +25,7 @@
     </div>
   </div>
 </div>
+<label class="aips-check-row"><input type="checkbox" checked>待清理曲目</label>
 <output></output>
 <script>
   const host = document.querySelector('.plugin-settings-content');
@@ -41,6 +42,10 @@
   }
   if (getComputedStyle(panel.querySelector('input')).appearance === 'none') {
     errors.push('云同步复选框不可见');
+  }
+  const cleanup = document.querySelector('.aips-check-row input');
+  if (getComputedStyle(cleanup).appearance === 'none' || !cleanup.offsetWidth || !cleanup.offsetHeight) {
+    errors.push('待清理复选框不可见');
   }
   document.querySelector('output').textContent = errors.join('。') || 'PASS';
   if (errors.length) throw new Error(errors.join('。'));

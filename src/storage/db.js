@@ -663,7 +663,7 @@ export class PluginDatabase {
 
   async createSyncRun(run) {
     await this._ensureOpen();
-    await this.db.run(
+    const result = await this.db.run(
       `INSERT INTO sync_runs (
         run_id, started_at, finished_at, status, liked_count_before, liked_count_after,
         planned_remove, actual_remove, planned_add, actual_add, summary_json, error
@@ -683,11 +683,12 @@ export class PluginDatabase {
         String(run.error || ''),
       ]
     );
+    if (!result?.ok) throw new Error('创建整理记录失败，已停止同步');
   }
 
   async finishSyncRun(runId, patch) {
     await this._ensureOpen();
-    await this.db.run(
+    const result = await this.db.run(
       `UPDATE sync_runs SET
         finished_at = ?, status = ?, liked_count_after = ?,
         actual_remove = ?, actual_add = ?, summary_json = ?, error = ?
@@ -703,9 +704,10 @@ export class PluginDatabase {
         runId,
       ]
     );
+    if (!result?.ok) throw new Error('保存整理结果失败，请检查本机存储');
   }
 
-  async appendSyncRunItems(items) {
+  async appendSyncRunItems(items, { updateCounts = false } = {}) {
     if (!items.length) return;
     const now = Date.now();
     const stmts = items.map((item) => ({
@@ -723,6 +725,14 @@ export class PluginDatabase {
         now,
       ],
     }));
+    if (updateCounts) {
+      // 计数和变动明细一起提交，任务中途退出也能在历史页找到可撤销项。
+      const count = (action) => items.filter((i) => i.action === action && i.status === 'ok').length;
+      stmts.push({
+        sql: 'UPDATE sync_runs SET actual_add = actual_add + ?, actual_remove = actual_remove + ? WHERE run_id = ?',
+        params: [count('add'), count('remove'), items[0].runId],
+      });
+    }
     await this._execTxChunked(stmts);
   }
 

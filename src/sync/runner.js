@@ -19,35 +19,24 @@ export async function safeAddTracksToPlaylist({
   signal,
   onBatchProgress,
 }) {
-  let limit = Math.max(1, Number(settings.batchSizeAdd || 35));
+  let limit = Math.max(1, Math.floor(Number(settings.batchSizeAdd)) || 35);
   const minMs = Number(settings.throttleMinMs ?? 300);
   const maxMs = Number(settings.throttleMaxMs ?? 600);
 
   const succeeded = [];
   const failed = [];
-  const skippedKeys = new Set();
-  const maxPasses = Math.ceil(tracksToAdd.length / 5) + 12;
-
-  for (let pass = 0; pass < maxPasses; pass++) {
+  // 每轮要么缩小批量，要么将至少一首从待处理列表移出。降级为单首后也必须处理到末尾。
+  let pending = tracksToAdd;
+  while (pending.length) {
     if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
 
     const beforeSnap = await kugouClient.readPlaylistTracks(listId, listName, signal);
     const existingSet = buildMatchKeySet(beforeSnap.tracks);
 
-    const remaining = tracksToAdd.filter((t) => {
-      if (skippedKeys.has(t.trackKey)) return false;
-      if (hasTrackMatch(t, existingSet)) return false;
-      // TOCTOU 防护：仅添加仍在最新『我喜欢』中的歌曲
-      if (likedKeySet && !hasTrackMatch(t, likedKeySet)) {
-        skippedKeys.add(t.trackKey);
-        return false;
-      }
-      return true;
-    });
+    pending = pending.filter((t) => !hasTrackMatch(t, existingSet) && (!likedKeySet || hasTrackMatch(t, likedKeySet)));
+    if (!pending.length) break;
 
-    if (remaining.length === 0) break;
-
-    const batch = remaining.slice(0, limit);
+    const batch = pending.slice(0, limit);
     let reqError = '';
     try {
       await kugouClient.addTracksRaw(listId, batch, signal);
@@ -61,29 +50,27 @@ export async function safeAddTracksToPlaylist({
 
     // 写后实读核对
     const afterSnap = await kugouClient.readPlaylistTracks(listId, listName, signal);
-    const orderCheck = verifyRelativeOrderPreserved(beforeSnap.tracks, afterSnap.tracks);
-    if (!orderCheck.preserved) {
-      throw new Error(`歌单『${listName}』原有曲目相对顺序发生异常变化，已安全停止写入`);
-    }
-
     const afterSet = buildMatchKeySet(afterSnap.tracks);
     const accepted = batch.filter((t) => hasTrackMatch(t, afterSet));
-    for (const t of accepted) succeeded.push(t);
-
-    if (onBatchProgress) {
-      onBatchProgress({ listName, addedSoFar: succeeded.length, total: tracksToAdd.length });
+    const rejected = [];
+    if (accepted.length) {
+      succeeded.push(...accepted);
+      pending = pending.filter((t) => !hasTrackMatch(t, afterSet));
+    } else if (batch.length > 1) {
+      limit = Math.floor(batch.length / 2);
+    } else {
+      const failure = { track: batch[0], error: reqError || '服务端未接收该曲目' };
+      rejected.push(failure);
+      failed.push(failure);
+      pending = pending.slice(1);
     }
 
-    if (accepted.length === 0) {
-      if (batch.length > 1) {
-        // 二分降级隔离坏曲
-        limit = Math.max(1, Math.floor(batch.length / 2));
-        continue;
-      }
-      // 单首仍失败：记录失败并跳过该首，不阻塞其余曲目
-      const bad = batch[0];
-      skippedKeys.add(bad.trackKey);
-      failed.push({ track: bad, error: reqError || '服务端未接收该曲目' });
+    // 即使本轮发现顺序异常或下一轮请求中止，也先保存已经实读确认的增量。
+    if (accepted.length || rejected.length) {
+      await onBatchProgress?.({ listName, addedSoFar: succeeded.length, total: tracksToAdd.length, accepted, rejected });
+    }
+    if (!verifyRelativeOrderPreserved(beforeSnap.tracks, afterSnap.tracks).preserved) {
+      throw new Error(`歌单『${listName}』原有曲目相对顺序发生异常变化，已安全停止写入`);
     }
   }
 
@@ -162,12 +149,23 @@ export async function executeSyncPlan({
 
   const signal = taskHandle.signal;
   const runItemsLog = [];
-  let itemsSaved = false;
+  let savedThrough = 0;
   let actualRemove = 0;
   let actualAdd = 0;
   let completedOps = 0;
   let likedCountBefore = 0;
   let likedCountAfter = 0;
+
+  // 每次只提交未保存的明细，异常收尾时不会重复写入已经成功的批次。
+  const saveProgress = async () => {
+    // 数据库每 400 条语句分事务，留一条语句在同一事务中更新批次计数。
+    const itemLimit = 399;
+    while (savedThrough < runItemsLog.length) {
+      const rows = runItemsLog.slice(savedThrough, savedThrough + itemLimit);
+      await db.appendSyncRunItems(rows, { updateCounts: true });
+      savedThrough += rows.length;
+    }
+  };
 
   const updateTaskItem = (listId, patch) => {
     const idx = taskItems.findIndex((i) => i.id === `pl:${listId}`);
@@ -179,17 +177,16 @@ export async function executeSyncPlan({
     });
   };
 
-  await db.createSyncRun({
-    runId,
-    startedAt: Date.now(),
-    status: 'running',
-    likedCountBefore: plan.likedCountBefore || 0,
-    plannedRemove: plannedRemoveCount,
-    plannedAdd: plannedAddCount,
-    summary: { playlists: involvedListIds.length },
-  });
-
   try {
+    await db.createSyncRun({
+      runId,
+      startedAt: Date.now(),
+      status: 'running',
+      likedCountBefore: plan.likedCountBefore || 0,
+      plannedRemove: plannedRemoveCount,
+      plannedAdd: plannedAddCount,
+      summary: { playlists: involvedListIds.length },
+    });
     // 0. 写入永久忽略清单（立即本地持久化）
     for (const ign of plan.ignoreEntries || []) {
       await db.addIgnoredTrack(ign.track, ign.reason || '用户标记仅留我喜欢');
@@ -198,6 +195,8 @@ export async function executeSyncPlan({
         trackKey: ign.track.trackKey, track: ign.track, status: 'ok',
       });
     }
+
+    await saveProgress();
 
     // 1. 执行前快照漂移与熔断二次校验（TOCTOU 防护）
     const userId = await kugouClient.getCurrentUserId(signal);
@@ -276,6 +275,7 @@ export async function executeSyncPlan({
           throw err;
         }
 
+        await saveProgress();
         updateTaskItem(listId, { status: 'running', detail: `已清理 ${Math.min(i + chunk.length, validItems.length)}/${validItems.length}` });
         if (i + delBatchSize < validItems.length) {
           await sleepAbortable(randomJitter(minMs, maxMs), signal);
@@ -301,39 +301,21 @@ export async function executeSyncPlan({
         likedKeySet,
         settings,
         signal,
-        onBatchProgress: ({ addedSoFar, total }) => {
+        onBatchProgress: async ({ accepted, rejected, addedSoFar, total }) => {
+          actualAdd += accepted.length;
+          completedOps += accepted.length + rejected.length;
+          const base = { runId, action: 'add', listId, listName: group.listName };
+          for (const track of accepted) {
+            runItemsLog.push({ ...base, trackKey: track.trackKey, track, status: 'ok', error: '' });
+          }
+          for (const { track, error } of rejected) {
+            failedAdds.push({ listName: group.listName, track, error });
+            runItemsLog.push({ ...base, trackKey: track.trackKey, track, status: 'failed', error });
+          }
+          await saveProgress();
           updateTaskItem(listId, { status: 'running', detail: `新增入库 ${addedSoFar}/${total}` });
         },
       });
-
-      actualAdd += succeeded.length;
-      completedOps += succeeded.length + failed.length;
-
-      for (const t of succeeded) {
-        runItemsLog.push({
-          runId,
-          action: 'add',
-          listId,
-          listName: group.listName,
-          trackKey: t.trackKey,
-          track: t,
-          status: 'ok',
-          error: '',
-        });
-      }
-      for (const f of failed) {
-        failedAdds.push({ listName: group.listName, ...f });
-        runItemsLog.push({
-          runId,
-          action: 'add',
-          listId,
-          listName: group.listName,
-          trackKey: f.track.trackKey,
-          track: f.track,
-          status: 'failed',
-          error: f.error,
-        });
-      }
 
       // 置顶曲目顺序保护（如年代歌单开头代表曲）
       const prof = profileById.get(listId);
@@ -362,8 +344,6 @@ export async function executeSyncPlan({
     if (plan.feedbackEntries?.length) {
       await db.recordUserFeedbackBatch(plan.feedbackEntries);
     }
-    await db.appendSyncRunItems(runItemsLog);
-    itemsSaved = true;
 
     likedCountAfter = likedCountBefore;
     await db.setLastLikedCount(likedCountAfter);
@@ -381,22 +361,22 @@ export async function executeSyncPlan({
       actualRemove,
       actualAdd,
       summary,
-      error: failedAdds.length ? `${failedAdds.length} 首曲目入库失败` : '',
+      error: failedAdds.length ? `${failedAdds.length} 条新增失败` : '',
     });
 
-    taskHandle.finish('completed', {
+    taskHandle.finish(failedAdds.length ? 'error' : 'completed', {
       progress: 100,
-      subtitle: `同步完成：清理 ${actualRemove} 条，新增 ${actualAdd} 条${failedAdds.length ? `，失败 ${failedAdds.length} 条` : ''}`,
+      subtitle: `${failedAdds.length ? '部分完成' : '同步完成'}：清理 ${actualRemove} 条，新增 ${actualAdd} 条${failedAdds.length ? `，失败 ${failedAdds.length} 条` : ''}`,
       items: taskItems,
       actions: onNavigateDetail
         ? [{ id: 'detail', label: '查看结果', variant: 'ghost', closePanel: true, onClick: onNavigateDetail }]
         : [],
     });
 
-    return { ok: true, runId, actualRemove, actualAdd, failedAdds, items: runItemsLog };
+    return { ok: !failedAdds.length, runId, actualRemove, actualAdd, failedAdds, items: runItemsLog };
   } catch (err) {
     const isAborted = err?.name === 'AbortError' || signal.aborted;
-    if (!itemsSaved) await db.appendSyncRunItems(runItemsLog).catch(() => {});
+    await saveProgress().catch(() => {});
     await db.finishSyncRun(runId, {
       status: isAborted ? 'aborted' : 'error',
       likedCountAfter: likedCountBefore,
@@ -456,7 +436,7 @@ export async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings })
 
     for (const [listId, group] of toRestoreByList) {
       if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
-      const { succeeded } = await safeAddTracksToPlaylist({
+      const { succeeded, failed } = await safeAddTracksToPlaylist({
         kugouClient,
         listId,
         listName: group.listName,
@@ -466,6 +446,9 @@ export async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings })
         signal,
       });
       restoredAdd += succeeded.length;
+      if (failed.length) {
+        throw new Error(`撤销未完成，已恢复 ${restoredAdd} 首。歌单『${group.listName}』有 ${failed.length} 首未能加回，已停止后续操作。${failed[0].error}`);
+      }
     }
 
     // 2. 反向撤销原 add -> 从对应歌单删掉对应曲目

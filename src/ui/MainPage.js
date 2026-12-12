@@ -503,7 +503,7 @@ export function createMainPage(ctx, service, { openSettings }) {
                       h('div', { class: 'aips-row-gap' }, [
                         h('input', {
                           type: 'checkbox',
-                          checked: rm.selected,
+                          checked: !snap.diff.circuitBreaker.tripped && rm.selected,
                           disabled: snap.diff.circuitBreaker.tripped,
                           onChange: (e) => (rm.selected = e.target.checked),
                         }),

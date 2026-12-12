@@ -164,7 +164,8 @@ export function createCloudSync(ctx, service, { button, hint, icon, hasChanges, 
         ])),
       ]),
       plan.wouldClearKeys ? h('div', { class: 'aips-text-danger', role: 'alert' },
-        '来源方案没有 API Key。勾选模型方案将清除' + (upload ? '云端' : '本机') + '已有的密钥。') : null,
+        '勾选模型方案会清除' + (upload ? '云端' : '本机') + ' ' + plan.keysAtRisk +
+        ' 个方案的 API Key。来源中缺少对应方案或密钥，已默认取消勾选。') : null,
       hint((creating ? '只上传勾选的项目。' : '勾选的项目将整体替换' + (upload ? '云端' : '本机') + '对应配置，未选项目保留。') +
         (selection.models ? '模型方案含 API Key 和接口地址。' : '') +
         (selection.ignoredTracks ? '忽略清单包含歌曲名称。' : '')),

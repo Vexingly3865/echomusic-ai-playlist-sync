@@ -854,6 +854,7 @@
 .aips-cloud-title svg { color: var(--aips-accent); }
 .aips-cloud-sync .aips-connection-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .aips-cloud-option { cursor: pointer; }
+.aips-check-row input[type="checkbox"],
 .aips-cloud-option input[type="checkbox"] {
   appearance: auto;
   flex-shrink: 0;
@@ -861,7 +862,7 @@
   height: 15px;
   margin: 0;
   cursor: pointer;
-  accent-color: var(--aips-accent);
+  accent-color: var(--aips-accent, var(--aips-primary));
 }
 .aips-cloud-actions { flex-wrap: wrap; justify-content: flex-end; }
 .aips-cloud-row {

@@ -64,6 +64,7 @@ export class LlmClient {
         method,
         headers,
         ...(body !== undefined ? { body } : {}),
+        ...(headers.Authorization ? { maxRedirects: 0 } : {}),
         responseType: 'text',
         timeoutMs,
         signal,
@@ -83,6 +84,7 @@ export class LlmClient {
         method,
         headers,
         ...(body !== undefined ? { body } : {}),
+        ...(headers.Authorization ? { redirect: 'error' } : {}),
         signal: controller.signal,
       });
       return {

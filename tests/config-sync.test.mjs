@@ -136,6 +136,43 @@ test('两个设备同步完整模型和分组，云端与本机连接存储隔�
   assert.ok(net.text);
 });
 
+test('同数量的模型方案中仅一套缺少密钥，上传和下载都默认保留目标端密钥', async (t) => {
+  const net = server();
+  const a = await device(t, net);
+  const b = await device(t, net);
+  const conn = login();
+  const phrase = randomUUID();
+  const first = { ...DEFAULT_LLM_PROFILE, apiKey: randomUUID() };
+  const second = { ...first, id: randomUUID(), apiKey: randomUUID() };
+  for (const dev of [a, b]) await dev.db.saveLlmProfile(first);
+  await a.db.saveLlmProfile(second);
+  await b.db.saveLlmProfile({ ...second, apiKey: '' });
+  const start = await a.sync.preview('upload', conn, phrase);
+  await start.apply(start.defaults, phrase);
+  const partial = await b.sync.preview('upload', conn, phrase);
+  assert.equal(partial.local.models, partial.remote.models);
+  assert.equal(partial.keysAtRisk, 1);
+  assert.equal(partial.defaults.models, false);
+  await partial.apply(partial.defaults);
+  const remote = await decryptConfig(net.text, phrase, 'settings');
+  assert.ok(remote.config.models.profiles.find((p) => p.id === second.id).apiKey === second.apiKey);
+
+  // 明确勾选仍可主动清除密钥。再次下载时，另一台设备的密钥也须得到保护。
+  const explicit = await b.sync.preview('upload', conn, phrase);
+  await explicit.apply({ models: true });
+  const down = await a.sync.preview('download', conn, phrase);
+  assert.equal(down.keysAtRisk, 1);
+  assert.equal(down.defaults.models, false);
+  await down.apply(down.defaults);
+  assert.ok((await a.db.getLlmProfiles()).find((p) => p.id === second.id).apiKey === second.apiKey);
+  await b.db.deleteLlmProfile(second.id);
+  const missing = await b.sync.preview('upload', conn, phrase);
+  await missing.apply({ models: true });
+  const fewer = await a.sync.preview('download', conn, phrase);
+  assert.equal(fewer.keysAtRisk, 1);
+  assert.equal(fewer.defaults.models, false);
+});
+
 test('可只同步分组或忽略清单，未勾选的远端内容保留，写入失败整批回滚', async (t) => {
   const net = server();
   const a = await device(t, net);
