@@ -47,13 +47,15 @@ test('特征提取识别版本标记、重录版疑点与游戏专辑线索', ()
   assert.equal(f2.isGameAlbumHint, true);
 });
 
-test('独占强规则命中与结构约束校验', () => {
+test('旧关键词不自动选中歌单，模型选中独占专题时仍保留互斥约束', () => {
   const model = new LocalPlaylistModel();
   model.fit([], PROFILES);
   const { feature } = mkFeat({ name: '祖坚正庆 - Endwalker (FF14)', bpm: 135 });
   const pred = model.predict(feature);
-  assert.deepEqual(pred.listIds, ['8']);
-  assert.equal(pred.source, 'local-rule');
+  assert.ok(!pred.listIds.includes('8'));
+  assert.equal(pred.source, 'local');
+  const messages = buildClassificationMessages({ items: [{ feature }], profiles: PROFILES });
+  assert.doesNotMatch(messages[0].content, /关键词|排除词|endwalker/i);
 
   // 如果大模型同时误选了独占歌单和普通歌单，约束函数应自动保留独占并剔除其余
   const checked = enforcePlaylistConstraints(['【AI】FF14', '【AI】游戏', '【AI】00后'], PROFILES);
@@ -200,7 +202,7 @@ test('chatCompletion 自动兼容 max_completion_tokens 与 temperature 参数�
   assert.equal('temperature' in seenPayloads[2], false);
 });
 
-test('手动纠正优先于普通推荐，排除词对本地、云端及重判均有效', async () => {
+test('手动纠正优先于普通推荐，旧版排除词不再影响本地、云端或重判', async () => {
   const entry = { ...mkFeat({ name: '乐队 - FF14 Remix' }), missingDimensions: ['scene'] };
   const { track, feature } = entry;
   const profiles = [PROFILES[0], PROFILES[1], { ...PROFILES[7], excludeKeywords: ['remix'] }];
@@ -220,10 +222,10 @@ test('手动纠正优先于普通推荐，排除词对本地、云端及重判�
   assert.deepEqual(remembered.selectedListIds, ['2']);
   assert.equal(calls, 0);
   await engine.reclassifySelectedWithLlm({ ...opts, items: [remembered] });
-  assert.deepEqual(remembered.selectedListIds, ['1']);
+  assert.deepEqual(remembered.selectedListIds, ['8']);
   local.fit([], profiles);
   const result = await engine.classifyTracks(opts);
-  assert.deepEqual(result.predictions[0].selectedListIds, ['1']);
+  assert.deepEqual(result.predictions[0].selectedListIds, ['8']);
   local.fit([], [{ ...profiles[0], excludeKeywords: ['remix'] }]);
-  assert.deepEqual(local.predict(feature).listIds, []);
+  assert.deepEqual(local.predict(feature).listIds, ['1']);
 });

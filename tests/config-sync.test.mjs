@@ -306,18 +306,44 @@ test('自动同步只覆盖确认过的范围，锁定或其他设备上传后�
   assert.ok((await a.sync.preview('download', conn, phrase)).conflict);
 });
 
-test('自定义规则可单独加密同步，手动纠正样本不上传', async (t) => {
+test('分组说明可单独加密同步，旧版关键词和排除词不进入快照', async (t) => {
   const net = server();
   const a = await device(t, net);
   const b = await device(t, net);
   const conn = login();
   const phrase = randomUUID();
   const playlistRules = { 4: { description: '指定专题', keywords: '示例', excludeKeywords: '翻唱' } };
-  await a.db.saveSettings({ playlistRules });
+  await a.db.setKv('settings', { playlistRules });
   const up = await a.sync.preview('upload', conn, phrase);
   await up.apply({ playlistRules: true }, phrase);
   const down = await b.sync.preview('download', conn, phrase);
   const result = await down.apply(down.defaults);
-  assert.deepEqual(result.playlistRules, playlistRules);
+  const expected = { 4: { description: '指定专题' } };
+  assert.deepEqual(result.playlistRules, expected);
+  assert.deepEqual((await decryptConfig(net.text, phrase, 'settings')).config.playlistRules, expected);
   assert.deepEqual(Object.keys((await decryptConfig(net.text, phrase, 'settings')).config), ['playlistRules']);
+});
+
+test('旧版云端规则只恢复说明，未勾选说明同步时生成说明不会触发上传', async (t) => {
+  const net = server();
+  const { db, sync } = await device(t, net);
+  const conn = login();
+  const phrase = randomUUID();
+  const old = { 2: { description: '安静专注', keywords: '旧词' }, 3: { excludeKeywords: '忽略' } };
+  net.text = await encryptConfig({ updatedAt: Date.now(), config: { playlistRules: old } }, phrase, 'settings');
+  const preview = await sync.preview('download', conn, phrase);
+  assert.equal(preview.remote.playlistRules, '1 张');
+  await preview.apply(preview.defaults);
+  assert.deepEqual((await db.getSettings()).playlistRules, { 2: { description: '安静专注' } });
+  await sync.remember(conn, phrase);
+  await sync.unlock(phrase);
+  await sync.setAuto(true);
+  await db.saveSettings({ playlistRules: { 2: { description: '安静专注' }, 4: { description: '新生成的说明' } } });
+  assert.equal(await sync.afterSave('playlistRules'), true);
+  assert.equal((await decryptConfig(net.text, phrase, 'settings')).config.playlistRules[4].description, '新生成的说明');
+  const up = await sync.preview('upload', conn, phrase);
+  await up.apply({ playlistGroups: true });
+  const before = net.requests.length;
+  await sync.afterSave('playlistRules');
+  assert.equal(net.requests.length, before);
 });

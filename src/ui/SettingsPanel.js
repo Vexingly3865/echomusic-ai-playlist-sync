@@ -48,9 +48,9 @@ export function createSettingsPanel(ctx, service) {
       const loadError = ref('');
       const saving = ref(false);
       const tab = ref('groups');
-      const settings = reactive({ ...DEFAULT_SETTINGS, playlistGroups: {} });
+      const settings = reactive({ ...DEFAULT_SETTINGS, playlistGroups: {}, playlistRules: {} });
       const playlists = ref([]);
-      const editingRule = ref(null);
+      const editingDescription = ref(null);
       const fetchingPlaylists = ref(false);
       const ignoredTracks = ref([]);
       const ignoredQuery = ref('');
@@ -128,7 +128,8 @@ export function createSettingsPanel(ctx, service) {
           for (const p of profiles.value) {
             if (savedProfiles.get(p.id) !== JSON.stringify(p)) await service.db.saveLlmProfile({ ...p });
           }
-          const updated = await service.db.saveSettings(options());
+          const updated = await service.db.saveSettings(options(), JSON.parse(savedOptions.value).playlistRules);
+          settings.playlistRules = { ...updated.playlistRules };
           service.kugou.updateSettings(updated);
           for (const id of savedProfiles.keys()) {
             if (!profiles.value.some((p) => p.id === id)) await service.db.deleteLlmProfile(id);
@@ -231,29 +232,28 @@ export function createSettingsPanel(ctx, service) {
         }
       };
 
-      const renderRule = (p) => {
+      const renderDescription = (p) => {
         const id = p.listId;
-        const rule = settings.playlistRules[id] || {};
-        const field = (key, label, placeholder) => h('label', { class: 'aips-field' }, [
-          label, h(key === 'description' ? 'textarea' : 'input', {
-            class: 'aips-input', 'aria-label': p.name + '的' + label, placeholder, maxlength: 500,
-            rows: 2, value: rule[key] || '',
-            onInput: (e) => {
-              const next = { ...settings.playlistRules[id], [key]: e.target.value };
-              if (Object.values(next).every((s) => !s.trim())) delete settings.playlistRules[id];
-              else settings.playlistRules[id] = next;
-            },
-          }),
-        ]);
+        const value = settings.playlistRules[id]?.description || '';
         return h('div', { class: 'aips-rule-fields' }, [
-          field('description', '分类说明', '例如，只收录最终幻想 14 原声及衍生改编'),
-          h('div', { class: 'aips-connection-fields' }, [
-            field('keywords', '优先关键词', 'FF14，Final Fantasy XIV'),
-            field('excludeKeywords', '排除词', '多个词用逗号分隔'),
+          h('label', { class: 'aips-field' }, [
+            '分组说明',
+            h('textarea', {
+              class: 'aips-input', 'aria-label': p.name + '的分组说明',
+              placeholder: '留空即可，AI 分类时会自动填写', maxlength: 500, rows: 3, value,
+              onInput: (e) => {
+                const description = e.target.value;
+                if (description) settings.playlistRules[id] = { description };
+                else delete settings.playlistRules[id];
+              },
+            }),
           ]),
-          hint('说明会发送给你选择的大模型，请勿填写密钥。关键词用于本地和大模型分类，排除词优先。'),
-          rule.description || rule.keywords || rule.excludeKeywords
-            ? button('清空规则', () => { delete settings.playlistRules[id]; }) : null,
+          h('div', { class: 'aips-description-actions' }, [
+            h('span', { class: 'aips-muted aips-text-xs' }, '说明会提供给分类模型，请勿填写隐私信息。'),
+            value.trim() ? button('清空说明', () => { delete settings.playlistRules[id]; }, {
+              class: 'aips-btn-xs', title: '清空说明，保存后下次 AI 分类时重新生成',
+            }) : null,
+          ]),
         ]);
       };
 
@@ -267,11 +267,13 @@ export function createSettingsPanel(ctx, service) {
               icon: 'refresh', disabled: fetchingPlaylists.value,
             }),
           ]),
+          count ? hint('AI 分类时会根据歌单名、分组和代表曲目补齐空白说明。已有说明会保留，点「编辑」即可微调。') : null,
           count ? h('div', { class: 'aips-settings-list' }, [
             h('div', { class: 'aips-playlist-row aips-list-head' }, [
-              h('span', null, '歌单'), h('span', null, '上次分组'), h('span', null, '分组方式'), h('span', null, '规则'),
+              h('span', null, '歌单'), h('span', null, '上次分组'), h('span', null, '分组方式'), h('span', null, '说明'),
             ]),
             ...playlists.value.map((p) => {
+              const description = settings.playlistRules[p.listId]?.description?.trim();
               const manualGroup = settings.playlistGroups[p.listId];
               const group = manualGroup || p.lastGroup;
               const title = p.name.startsWith(settings.prefix) ? p.name.slice(settings.prefix.length).trim() : p.name;
@@ -295,11 +297,12 @@ export function createSettingsPanel(ctx, service) {
                   ...Object.entries(PLAYLIST_GROUPS).map(([id, label]) => h('option', { value: id }, label)),
                 ]),
                 h('button', {
-                  type: 'button', class: ['aips-chip', settings.playlistRules[p.listId] ? 'is-active' : ''],
-                  'aria-label': p.name + '的分类规则', 'aria-expanded': editingRule.value === p.listId,
-                  onClick: () => { editingRule.value = editingRule.value === p.listId ? null : p.listId; },
-                }, editingRule.value === p.listId ? '收起' : settings.playlistRules[p.listId] ? '已设' : '设置'),
-                editingRule.value === p.listId ? renderRule(p) : null,
+                  type: 'button', class: ['aips-chip', description ? 'is-active' : ''],
+                  'aria-label': '编辑' + p.name + '的分组说明', 'aria-expanded': editingDescription.value === p.listId,
+                  title: description || '下次 AI 分类时自动填写',
+                  onClick: () => { editingDescription.value = editingDescription.value === p.listId ? null : p.listId; },
+                }, editingDescription.value === p.listId ? '收起' : description ? '编辑' : '待补'),
+                editingDescription.value === p.listId ? renderDescription(p) : null,
               ]);
             }),
           ]) : h('div', { class: 'aips-settings-empty' }, [

@@ -111,6 +111,50 @@ export class AiPlaylistSyncService {
     return { userId, liked, otherOwned, likedData, aiLoaded, profiles, ignoredTracks, diff, cache };
   }
 
+  // 分类前批量补齐说明，单曲重判与常规分类共用。生成失败不影响歌曲分类。
+  async completeDescriptions(settings, profiles, llmProfile, report, signal) {
+    if (!llmProfile?.baseUrl || !llmProfile.model) return;
+    const missing = profiles.filter((p) => p.enabled !== false && !p.description?.trim());
+    if (!missing.length) return;
+    report?.(`正在为 ${missing.length} 张歌单编写分组说明…`);
+    const generated = new Map();
+    for (let i = 0; i < missing.length; i += 12) {
+      if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
+      const batch = missing.slice(i, i + 12);
+      try {
+        const descriptions = await this.llmClient.describePlaylists(llmProfile, batch, signal);
+        for (const profile of batch) {
+          const text = descriptions.get(profile.listId);
+          if (text) generated.set(profile.listId, text);
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err;
+        break;
+      }
+    }
+    if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
+    let count = 0;
+    try {
+      const result = await this.db.fillMissingDescriptions(generated, settings);
+      settings.playlistRules = result.rules;
+      count = result.count;
+      for (const p of profiles) p.description = result.rules[p.listId]?.description || '';
+    } catch {
+      this.ctx.toast?.warning?.('分组说明未能保存，将按原有设置继续分类');
+      return;
+    }
+    const remaining = missing.filter((p) => !p.description).length;
+    if (remaining) this.ctx.toast?.warning?.(`还有 ${remaining} 张歌单缺少说明，下次 AI 分类时会重新尝试`);
+    else if (count) this.ctx.toast?.success?.(`已补齐 ${count} 张歌单的分组说明，可在设置中微调`);
+    if (count) {
+      try {
+        await this.configSync.afterSave('playlistRules');
+      } catch {
+        this.ctx.toast?.warning?.('分组说明已保存在本机，请到云同步中核对上传状态');
+      }
+    }
+  }
+
   /**
    * 只读扫描，完整模式跳过歌单与大模型推荐缓存：
    * 1. 拉取用户歌单与全部『我喜欢』/『【AI】』歌单曲目（校验 list_ver 一致性）
@@ -129,6 +173,12 @@ export class AiPlaylistSyncService {
 
     const { userId, liked, otherOwned, likedData, aiLoaded, profiles, ignoredTracks, diff, cache } =
       await this.readLibrary(settings, { full, signal, report });
+
+    const aiMode = settings.classifierMode !== 'local';
+    const llmProfile = aiMode ? await this.getActiveLlmProfile(settings) : null;
+    if (aiMode && (diff.toClassify.length || full || llmProfile.apiKey || llmProfile.baseUrl !== DEFAULT_LLM_PROFILE.baseUrl)) {
+      await this.completeDescriptions(settings, profiles, llmProfile, report, signal);
+    }
 
     let classifyResult = { predictions: [], warnings: [], llmUsedCount: 0, effectiveMode: settings.classifierMode };
     const featureMap = new Map();
@@ -183,8 +233,7 @@ export class AiPlaylistSyncService {
         feature: featureMap.get(item.track.trackKey),
       }));
 
-      const llmProfile = await this.getActiveLlmProfile(settings);
-      if (settings.classifierMode !== 'local') await cache.loadAnswers();
+      if (aiMode) await cache.loadAnswers();
       const modeLabel = settings.classifierMode === 'local' ? '纯本地离线模式' : '大模型 AI 模式';
       report(`正在为 ${classifyEntries.length} 首曲目生成分类推荐（${modeLabel}）...`);
       classifyResult = await this.orchestrator.classifyTracks({
@@ -270,6 +319,8 @@ export class AiPlaylistSyncService {
     const settings = await this.db.getSettings();
     this.checkPreviewGroups(settings);
     const llmProfile = await this.getActiveLlmProfile(settings);
+    await this.completeDescriptions(settings, this.lastSnapshot.profiles, llmProfile);
+    this.lastSnapshot.ruleVersion = JSON.stringify(settings.playlistRules || {});
     const result = await this.orchestrator.reclassifySelectedWithLlm({
       items,
       profiles: this.lastSnapshot.profiles,
@@ -397,7 +448,7 @@ export class AiPlaylistSyncService {
   checkPreviewGroups(settings) {
     const snap = this.lastSnapshot;
     if (snap.ruleVersion && snap.ruleVersion !== JSON.stringify(settings.playlistRules || {})) {
-      throw new Error('歌单规则已更改，请重新扫描并核对预览');
+      throw new Error('分组说明已更改，请重新扫描并核对预览');
     }
     if (snap.profiles.some((p) => snap.playlistGroups?.[p.listId] !== settings.playlistGroups?.[p.listId])) {
       throw new Error('歌单分组已更改，请重新点击「一键整理歌单」并确认最新预览');
@@ -427,12 +478,12 @@ export class AiPlaylistSyncService {
       this.kugou.updateSettings(settings);
       const library = await this.readLibrary(settings, { full: true, expectedUser: summary.userId });
       const plan = buildRetryPlan({
-        runId, rows, library, albumCache: await this.db.getAlbumCacheMap(), playlistStore: this.ctx.stores?.playlist,
+        runId, rows, library, playlistStore: this.ctx.stores?.playlist,
       });
       if (!plan.retryItems.length) {
         throw new Error(library.diff.circuitBreaker.tripped && rows.some((row) => row.action === 'remove')
           ? library.diff.circuitBreaker.reason
-          : '红心、歌单或分类规则已变化，没有仍需执行的操作。请重新扫描核对。');
+          : '红心、歌单或分组已变化，没有仍需执行的操作。请重新扫描核对。');
       }
       this.lastSnapshot = null;
       const result = await executeSyncPlan({

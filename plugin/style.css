@@ -722,7 +722,8 @@
 .aips-last-group, .aips-list-head { color: var(--aips-text-sub); }
 .aips-rule-fields { display: grid; grid-column: 1 / -1; gap: 10px; min-width: 0; padding: 8px 0; }
 .aips-rule-fields textarea { height: auto; resize: vertical; }
-.aips-rule-fields .aips-btn { justify-self: start; }
+.aips-description-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.aips-description-actions .aips-btn { margin-left: auto; }
 .aips-rule-fields .aips-field { min-width: 0; gap: 5px; }
 .aips-playlist-row.aips-list-head {
   background: var(--aips-subtle-bg);

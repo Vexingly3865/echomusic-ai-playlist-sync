@@ -1,17 +1,14 @@
-import { enforcePlaylistConstraints, evaluateKeywordRules } from './rules.js';
+import { enforcePlaylistConstraints } from './rules.js';
 import { LlmClient } from './llmClient.js';
 
-// 先排除禁选项，再用人工选择替换对应维度。只有缺失的维度交给模型补齐。
+// 用人工选择替换对应维度。只有缺失的维度交给模型补齐。
 function constrain(item, candidates, profiles, manual = []) {
-  const { keywordBoosts, matchedExclusive } = evaluateKeywordRules(item.feature, profiles);
-  const eligible = profiles.filter((p) => !keywordBoosts.get(String(p.listId))?.excluded);
-  if (matchedExclusive.length) return enforcePlaylistConstraints([matchedExclusive[0].listId], eligible);
-  const preferred = eligible.filter((p) => manual.includes(String(p.listId)) &&
+  const preferred = profiles.filter((p) => manual.includes(String(p.listId)) &&
     (p.isExclusive || !item.missingDimensions || item.missingDimensions.includes(p.dimensionGroup || 'scene')));
   const fixed = new Set(preferred.map((p) => p.dimensionGroup || 'scene'));
-  const remaining = preferred.length ? eligible.filter((p) => !p.isExclusive && !fixed.has(p.dimensionGroup || 'scene')) : eligible;
+  const remaining = preferred.length ? profiles.filter((p) => !p.isExclusive && !fixed.has(p.dimensionGroup || 'scene')) : profiles;
   const added = enforcePlaylistConstraints(candidates, remaining, item.missingDimensions);
-  return enforcePlaylistConstraints([...preferred.map((p) => p.listId), ...added.listIds], eligible, item.missingDimensions);
+  return enforcePlaylistConstraints([...preferred.map((p) => p.listId), ...added.listIds], profiles, item.missingDimensions);
 }
 
 /**
@@ -49,7 +46,7 @@ export class ClassificationOrchestrator {
       });
       const learned = this.localModel.corrections?.get(entry.track.trackKey) || [];
       const manual = constrain(entry, [], enabledProfiles, learned);
-      const remembered = learned.length && manual.valid && localPred.source !== 'local-rule';
+      const remembered = learned.length && manual.valid;
       const checked = constrain(entry, localPred.listIds, enabledProfiles, learned);
       return {
         ...entry,
@@ -79,12 +76,12 @@ export class ClassificationOrchestrator {
       return { predictions, warnings, llmUsedCount: 0, effectiveMode };
     }
 
-    // 决定哪些条目发给大模型（强规则命中的独占曲目可直接确定，其余全部交由大模型）
+    // 人工确认已覆盖缺失维度时，不重复调用大模型。
     const toLlm = [];
     const keys = new Map();
     let cachedCount = 0;
     for (const item of predictions) {
-      if (['local-rule', 'manual-memory'].includes(item.source)) continue;
+      if (item.source === 'manual-memory') continue;
       if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
       const key = cache && await cache.signature(llmProfile, item, enabledProfiles).catch(() => null);
       const saved = key && cache.answers.get(key);

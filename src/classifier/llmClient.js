@@ -1,4 +1,4 @@
-import { buildClassificationMessages, parseLlmClassificationJson } from './promptBuilder.js';
+import { buildClassificationMessages, buildDescriptionMessages, parseLlmClassificationJson, parsePlaylistDescriptions } from './promptBuilder.js';
 
 function normalizeBaseUrl(baseUrl) {
   return String(baseUrl || '')
@@ -164,7 +164,7 @@ export class LlmClient {
     }
   }
 
-  async chatCompletion(profile, messages, signal) {
+  async chatCompletion(profile, messages, signal, maxAttempts = 4) {
     const url = buildChatCompletionsUrl(profile.baseUrl);
     if (!profile.model) throw new Error('未配置大模型 Model 名称');
 
@@ -187,7 +187,7 @@ export class LlmClient {
     };
 
     let lastError = null;
-    for (let attempt = 0; attempt < 4; attempt++) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
       try {
         const res = await this._postJson(url, headers, payload, Number(profile.timeoutMs || 60000), signal);
@@ -260,6 +260,12 @@ export class LlmClient {
       model: res.model,
       preview: res.content.slice(0, 80),
     };
+  }
+
+  async describePlaylists(profile, profiles, signal) {
+    const messages = buildDescriptionMessages(profiles);
+    const res = await this.chatCompletion(profile, messages, signal, 2);
+    return parsePlaylistDescriptions(res.content, profiles);
   }
 
   async classifyBatch(profile, items, profiles, signal) {

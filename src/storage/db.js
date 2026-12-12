@@ -1,7 +1,13 @@
 import { DB_NAME, DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, KNOWN_PLAYLIST_PRESETS, PLAYLIST_GROUPS } from '../constants.js';
 
-function ruleTerms(value) {
-  return [...new Set(String(value || '').split(/[,，、;；\n]/).map((s) => s.trim()).filter(Boolean))];
+// 旧版设置仍可读取。只有分组说明参与分类、保存和同步。
+function descriptionsOnly(rules) {
+  const result = {};
+  for (const [id, rule] of Object.entries(rules || {})) {
+    const description = typeof rule?.description === 'string' ? rule.description.trim() : '';
+    if (description && /^[a-zA-Z0-9][\w-]{0,127}$/.test(id)) result[id] = { description };
+  }
+  return result;
 }
 
 const SCHEMA_SQL = `
@@ -218,14 +224,46 @@ export class PluginDatabase {
 
   async getSettings(strict = false) {
     const saved = await this.getKv('settings', {}, strict);
-    return { ...DEFAULT_SETTINGS, ...(saved || {}) };
+    return { ...DEFAULT_SETTINGS, ...(saved || {}), playlistRules: descriptionsOnly(saved?.playlistRules) };
   }
 
-  async saveSettings(partial) {
-    const current = await this.getSettings();
+  async saveSettings(partial, originalRules = null) {
+    const current = await this.getSettings(true);
     const next = { ...current, ...partial };
+    next.playlistRules = descriptionsOnly(next.playlistRules);
+    if (originalRules) {
+      // 设置页打开期间扫描可能刚补齐说明，只提交用户实际编辑过的条目。
+      const edited = next.playlistRules;
+      next.playlistRules = { ...current.playlistRules };
+      for (const id of Object.keys({ ...originalRules, ...edited })) {
+        if (originalRules[id]?.description === edited[id]?.description) continue;
+        if (edited[id]) next.playlistRules[id] = edited[id];
+        else delete next.playlistRules[id];
+      }
+    }
     await this.setKv('settings', next);
     return next;
+  }
+
+  async fillMissingDescriptions(generated, original) {
+    // 模型请求期间用户可能修改了分组、说明或其他选项。只向仍为空的项写入。
+    const saved = await this.getKv('settings', {}, true);
+    const rules = descriptionsOnly(saved.playlistRules);
+    const filled = [];
+    for (const [id, description] of generated) {
+      if (rules[id] || saved.playlistGroups?.[id] !== original.playlistGroups?.[id]) continue;
+      rules[id] = { description };
+      filled.push(id);
+    }
+    if (filled.length) {
+      const { sql, params } = this._kvStatement('settings', { ...saved, playlistRules: rules });
+      const result = await this.db.run(sql + ' WHERE kv_store.value_json = ?', [...params, JSON.stringify(saved)]);
+      if (!result?.ok) throw new Error('保存分组说明失败');
+    }
+    // 写入前若设置发生变化，条件更新会跳过。始终以实际保存的说明为准。
+    const current = await this.getSettings(true);
+    const added = filled.filter((id) => current.playlistRules[id]?.description === generated.get(id));
+    return { rules: current.playlistRules, count: added.length };
   }
 
   async getLastLikedCount() {
@@ -241,6 +279,7 @@ export class PluginDatabase {
 
   async getPlaylistProfiles() {
     await this._ensureOpen();
+    const { playlistRules } = await this.getSettings();
     const res = await this.db.all('SELECT * FROM playlist_profiles ORDER BY name ASC', [], { limit: 500 });
     if (!res?.ok) return [];
     return res.rows.map((r) => ({
@@ -250,9 +289,7 @@ export class PluginDatabase {
       dimensionGroup: String(r.dimension_group || 'scene'),
       isExclusive: Boolean(r.is_exclusive),
       enabled: Boolean(r.enabled),
-      description: String(r.description || ''),
-      keywords: safeParse(r.keywords_json, []),
-      excludeKeywords: safeParse(r.exclude_keywords_json, []),
+      description: playlistRules[r.list_id]?.description || '',
       pinnedTracks: safeParse(r.pinned_tracks_json, []),
       lastCount: Number(r.last_count || 0),
       updatedAt: Number(r.updated_at || 0),
@@ -265,9 +302,9 @@ export class PluginDatabase {
     const res = await this.db.run(
       `INSERT INTO playlist_profiles (
         list_id, global_id, name, dimension_group, is_exclusive, enabled,
-        description, keywords_json, exclude_keywords_json, pinned_tracks_json,
+        description, pinned_tracks_json,
         last_count, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(list_id) DO UPDATE SET
         global_id = excluded.global_id,
         name = excluded.name,
@@ -275,8 +312,6 @@ export class PluginDatabase {
         is_exclusive = excluded.is_exclusive,
         enabled = excluded.enabled,
         description = excluded.description,
-        keywords_json = excluded.keywords_json,
-        exclude_keywords_json = excluded.exclude_keywords_json,
         pinned_tracks_json = excluded.pinned_tracks_json,
         last_count = excluded.last_count,
         updated_at = excluded.updated_at`,
@@ -288,8 +323,6 @@ export class PluginDatabase {
         profile.isExclusive ? 1 : 0,
         profile.enabled === false ? 0 : 1,
         String(profile.description || ''),
-        JSON.stringify(profile.keywords || []),
-        JSON.stringify(profile.excludeKeywords || []),
         JSON.stringify(profile.pinnedTracks || []),
         Number(profile.lastCount || 0),
         now,
@@ -377,8 +410,6 @@ export class PluginDatabase {
         isExclusive: group === 'exclusive',
         enabled: true,
         description: rule.description?.trim() || '',
-        keywords: ruleTerms(rule.keywords),
-        excludeKeywords: ruleTerms(rule.excludeKeywords),
         pinnedTracks,
         lastCount: tracks.length,
         avgBpm,
@@ -611,7 +642,7 @@ export class PluginDatabase {
       );
     }
     if (playlistGroups) settings.playlistGroups = playlistGroups;
-    if (playlistRules) settings.playlistRules = playlistRules;
+    if (playlistRules) settings.playlistRules = descriptionsOnly(playlistRules);
     if (models || playlistGroups || playlistRules) statements.push(this._kvStatement('settings', settings));
     if (ignoredTracks) {
       statements.push({ sql: 'DELETE FROM ignored_tracks', params: [] });

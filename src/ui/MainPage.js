@@ -22,7 +22,6 @@ function sourceBadgeLabel(source) {
   if (source === 'llm-cache') return 'AI 缓存';
   if (source === 'cloud-llm') return '云端 AI';
   if (source === 'local-llm') return '本机 AI';
-  if (source === 'local-rule') return '规则';
   return '本地';
 }
 

@@ -4,7 +4,7 @@ import { SyncError } from '../sync/webdav.js';
 const SECTIONS = [
   ['models', '分类引擎与模型方案'],
   ['playlistGroups', '手动歌单分组'],
-  ['playlistRules', '自定义歌单规则'],
+  ['playlistRules', '歌单分组说明'],
   ['ignoredTracks', '忽略清单'],
 ];
 
@@ -150,7 +150,7 @@ export function createCloudSync(ctx, service, { button, hint, icon, hasChanges, 
       h('input', {
         type: 'checkbox', checked: !!meta.value.auto, disabled: !meta.value.scope?.length,
         onChange: (e) => run('更新中…', async () => { await sync.setAuto(e.target.checked); await refresh(); }),
-      }), '保存设置时自动上传上次选中的模型、分组和规则',
+      }), '保存设置时自动上传上次选中的模型、分组和说明',
     ]) : null,
     !locked.value && !saved.value ? h('label', { class: 'aips-cloud-option' }, [
       h('input', { type: 'checkbox', checked: remember.value, onChange: (e) => { remember.value = e.target.checked; } }),

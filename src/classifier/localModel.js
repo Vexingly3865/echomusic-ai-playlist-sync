@@ -1,5 +1,5 @@
 import { getTrackMatchKeys } from '../kugou/client.js';
-import { enforcePlaylistConstraints, evaluateKeywordRules } from './rules.js';
+import { enforcePlaylistConstraints } from './rules.js';
 
 function gaussianScore(value, mean, std) {
   if (!value || !mean) return 0;
@@ -239,23 +239,6 @@ export class LocalPlaylistModel {
   predict(feature, options = {}) {
     const threshold = Number(options.localThreshold ?? 0.42);
     const targetDimensions = options.missingDimensions || null;
-    const { matchedExclusive, keywordBoosts } = evaluateKeywordRules(feature, this.profiles);
-
-    // 1. 强独占规则命中（如 FF14）
-    if (matchedExclusive.length > 0) {
-      const topEx = matchedExclusive[0];
-      return {
-        listIds: [topEx.listId],
-        playlistNames: [topEx.name],
-        confidence: topEx.score,
-        source: 'local-rule',
-        reasons: [topEx.reason],
-        needsReview: false,
-        scoresByPlaylist: { [topEx.listId]: topEx.score },
-        fewShotNeighbors: this.retrieveSimilarSamples(feature, options.fewShotPerTrack ?? 4, feature.trackKey),
-      };
-    }
-
     const { vec, norm } = this._toTfIdfVector(feature.tokens);
     const neighbors = this.retrieveSimilarSamples(feature, 8, feature.trackKey);
     const scores = new Map();
@@ -266,13 +249,6 @@ export class LocalPlaylistModel {
 
     for (const prof of this.profiles) {
       const id = String(prof.listId);
-      const kb = keywordBoosts.get(id);
-      if (kb?.excluded) {
-        scores.set(id, 0);
-        reasonsMap.set(id, [kb.reason]);
-        continue;
-      }
-
       const stats = this.playlistStats.get(id);
       const reasons = [];
       let score = 0;
@@ -362,18 +338,12 @@ export class LocalPlaylistModel {
         score += 0.14 * Math.min(1, cos * 2.2);
       }
 
-      // (8) 关键词加权
-      if (kb?.boost > 0) {
-        score += kb.boost;
-        reasons.push(kb.reason);
-      }
-
       const clamped = Math.max(0, Math.min(1, score));
       scores.set(id, clamped);
       reasonsMap.set(id, reasons);
     }
 
-    // 检查是否高分命中独占歌单（通过历史歌手/特征而非仅关键词）
+    // 检查是否高分命中独占歌单（通过历史歌手和曲目特征）
     const exclusiveProfiles = this.profiles.filter((p) => p.isExclusive);
     for (const ep of exclusiveProfiles) {
       const s = scores.get(String(ep.listId)) || 0;
@@ -392,7 +362,7 @@ export class LocalPlaylistModel {
     }
 
     // 按普通维度分别挑选推荐歌单（保证每个缺失维度都有保底候选）
-    const normalProfiles = this.profiles.filter((p) => !p.isExclusive && !keywordBoosts.get(String(p.listId))?.excluded);
+    const normalProfiles = this.profiles.filter((p) => !p.isExclusive);
     const dimGroups = new Map();
     for (const p of normalProfiles) {
       const dim = p.dimensionGroup || 'scene';

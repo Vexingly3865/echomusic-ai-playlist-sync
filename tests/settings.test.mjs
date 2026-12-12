@@ -53,3 +53,30 @@ test('手动切换模型地址与切换预设均清除旧密钥，获取模型�
   await click('Ollama');
   assert.equal(input('API Key').value, '');
 });
+
+test('分组说明可查看、微调或清空，设置页不提供关键词和排除词', async () => {
+  const name = '【AI】FF14';
+  const original = '自动生成的专题说明';
+  let saved = { playlistRules: { 8: { description: original } } };
+  const db = {
+    getSettings: async () => saved,
+    getLlmProfiles: async () => [], getKv: async (_, fallback) => fallback, getIgnoredTracks: async () => [],
+    saveSettings: async (next) => { saved = next; return next; },
+  };
+  const service = { db, getPlaylistGroupOptions: async () => [{ name, listId: '8', count: 3 }], kugou: { updateSettings() {} } };
+  const toast = { success() {}, danger: (msg) => assert.fail(msg) };
+  const { render, mounted } = mount((vue) => createSettingsPanel({ vue, toast }, service).setup());
+  await mounted();
+  const click = (label) => nodes(render()).find((n) => n.tag === 'button' && text(n) === label).props.onClick();
+  const field = () => nodes(render()).find((n) => n.tag === 'textarea').props;
+  click('编辑');
+  assert.equal(field().value, original);
+  assert.doesNotMatch(text(render()), /关键词|排除词/);
+  field().onInput({ target: { value: '只收录主题曲与配乐' } });
+  await click('保存设置');
+  assert.deepEqual(saved.playlistRules, { 8: { description: '只收录主题曲与配乐' } });
+  click('清空说明');
+  await click('保存设置');
+  assert.deepEqual(saved.playlistRules, {});
+  assert.match(field().placeholder, /自动填写/);
+});

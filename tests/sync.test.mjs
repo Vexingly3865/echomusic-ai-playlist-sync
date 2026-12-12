@@ -32,6 +32,7 @@ async function fixture(t) {
   const tasks = [];
   const ctx = {
     sqlite: { open: () => db },
+    net: { request: async () => ({ status: 200, data: { choices: [{ message: { content: '{"results":[]}' } }] } }) },
     tasks: { register: () => ({
       signal: new AbortController().signal, update() {},
       finish: (status) => tasks.push(status),
@@ -313,22 +314,22 @@ test('历史明细只读指定批次，分段读取不丢失、重复或混入�
   assert.ok(items.every((x) => x.runId === 'large'));
 });
 
-test('歌单规则按 ID 保存，改名后继续应用，过期预览不能执行', async (t) => {
+test('分组说明按 ID 保存，改名后继续应用，旧关键词被忽略，过期预览不能执行', async (t) => {
   const { service, lists } = await fixture(t);
   const rule = { description: '只收录指定专题', keywords: '曲目4，主题曲, 曲目4', excludeKeywords: '翻唱' };
   await service.db.saveSettings({ classifierMode: 'local', playlistGroups: { 4: 'exclusive' }, playlistRules: { 4: rule } });
   lists[4].name = '【AI】已改名';
   const snap = await service.scanAndPreview();
   const profile = snap.profiles.find((p) => p.listId === '4');
-  assert.deepEqual(profile.keywords, ['曲目4', '主题曲']);
-  assert.deepEqual(profile.excludeKeywords, ['翻唱']);
+  assert.equal(profile.keywords, undefined);
+  assert.equal(profile.excludeKeywords, undefined);
   assert.equal(profile.description, rule.description);
-  assert.deepEqual(snap.predictions.find((p) => p.track.fileId === 4).selectedListIds, ['4']);
+  assert.ok(!snap.predictions.find((p) => p.track.fileId === 4).selectedListIds.includes('4'));
   await service.db.saveSettings({ playlistRules: {} });
-  await assert.rejects(service.runConfirmedSync(), /歌单规则已更改/);
+  await assert.rejects(service.runConfirmedSync(), /分组说明已更改/);
 });
 
-test('增量扫描仅实读变更的歌单，按输入复用有效推荐，改规则与完整扫描强制更新', async (t) => {
+test('增量扫描仅实读变更的歌单，按输入复用有效推荐，改说明与完整扫描强制更新', async (t) => {
   const { service, ctx } = await fixture(t);
   const api = ctx.kugou.playlist;
   const catalog = api.getUserPlaylists;
@@ -530,14 +531,11 @@ test('失败移出用当前 fileId 重试，服务端拒绝不会标为成功，
   assert.deepEqual((await db.getSyncRunItems(runId)).map((i) => i.status), ['retried', 'failed']);
 });
 
-test('不重试已取消红心、已忽略、已被排除或原账号以外的失败操作', async (t) => {
+test('不重试已取消红心、已忽略或原账号以外的失败操作', async (t) => {
   const { service, db, lists, writes, runId, items, ctx } = await historyFixture(t, [[4, 2, 'add'], [1, 2, 'add', 'ok']]);
   lists[1].ids = [1, 2, 3];
   await assert.rejects(service.retryFailed(runId), /已变化/);
   lists[1].ids.push(4);
-  await db.saveSettings({ playlistRules: { 2: { excludeKeywords: '曲目4' } } });
-  await assert.rejects(service.retryFailed(runId), /已变化/);
-  await db.saveSettings({ playlistRules: {} });
   await db.addIgnoredTrack(items[0].track, '测试');
   await assert.rejects(service.retryFailed(runId), /已变化/);
   const catalog = ctx.kugou.playlist.getUserPlaylists;
@@ -589,4 +587,130 @@ test('撤销时不移出后来手动重新添加的同曲新记录', async (t) =
   const undone = await service.rollbackRun(retry.runId);
   assert.equal(undone.revertedRemove, 0);
   assert.deepEqual(writes, [['add', '2', 4]]);
+});
+
+test('AI 分类先批量补齐空白说明，当次立即使用，已有说明、手动微调和未扫描歌单保持不变', async (t) => {
+  const { service, ctx } = await fixture(t);
+  const descriptions = {
+    2: { description: '我写的工作说明' }, 3: { description: '  ' }, 9: { description: '其他歌单' },
+  };
+  await service.db.saveSettings({
+    classifierMode: 'cloud', playlistGroups: { 2: 'scene', 3: 'era', 4: 'exclusive' }, playlistRules: descriptions,
+  });
+  const requests = [];
+  const classificationPrompts = [];
+  const sync = [];
+  service.configSync.afterSave = async (section) => sync.push(section);
+  ctx.net.request = async ({ body }) => {
+    const messages = JSON.parse(body).messages;
+    const { playlists } = JSON.parse(messages[1].content);
+    requests.push(playlists);
+    const results = playlists.map((p) => ({ id: p.id, description: '自动说明 ' + p.name })).reverse();
+    return { status: 200, data: { choices: [{ message: { content: JSON.stringify({ results }) } }] } };
+  };
+  service.llmClient.classifyBatch = async (profile, items, profiles) => {
+    classificationPrompts.push(buildClassificationMessages({ items, profiles })[0].content);
+    return { results: items.map((item) => ({ id: item.trackKey, playlists: ['2', '3'], confidence: 0.9 })) };
+  };
+  const snap = await service.scanAndPreview();
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].map((p) => p.name), ['【AI】90后', '【AI】专题']);
+  assert.deepEqual(requests[0].map((p) => p.group), ['年代维度', '独占专题']);
+  assert.deepEqual(Object.keys(requests[0][0]), ['id', 'name', 'group', 'samples']);
+  assert.equal(requests[0][0].samples.length, 2);
+  assert.equal(snap.profiles[1].description, '自动说明 【AI】90后');
+  assert.match(classificationPrompts[0], /我写的工作说明/);
+  assert.match(classificationPrompts[0], /自动说明 【AI】专题/);
+  assert.deepEqual(sync, ['playlistRules']);
+  const saved = await service.db.getSettings();
+  assert.equal(saved.playlistRules[9].description, '其他歌单');
+  assert.equal(saved.playlistRules[3].description, '自动说明 【AI】90后');
+  assert.equal(JSON.stringify(saved.playlistRules), snap.ruleVersion);
+  assert.equal((await service.scanAndPreview()).cachedPredictionCount, 2);
+  assert.equal(requests.length, 1);
+
+  // 已打开但没有动过说明的设置页不能用过期内容覆盖新说明。
+  await service.db.saveSettings({ playlistRules: { 2: descriptions[2], 9: descriptions[9] } },
+    { 2: descriptions[2], 9: descriptions[9] });
+  assert.deepEqual((await service.db.getSettings()).playlistRules, saved.playlistRules);
+  saved.playlistRules[3].description = '只看原曲流行年代';
+  await service.db.saveSettings({ playlistRules: saved.playlistRules });
+  await service.scanAndPreview(null, null, { full: true });
+  assert.equal(requests.length, 1);
+  assert.match(classificationPrompts.at(-1), /只看原曲流行年代/);
+  delete saved.playlistRules[4];
+  await service.db.saveSettings({ playlistRules: saved.playlistRules });
+  await service.scanAndPreview();
+  assert.deepEqual(requests[1].map((p) => p.name), ['【AI】专题']);
+});
+
+test('模型漏答、错号、重复或返回无效内容时仍继续分类，下次只补缺失项', async (t) => {
+  const { service, ctx } = await fixture(t);
+  const batches = [];
+  let classified = 0;
+  service.llmClient.classifyBatch = async () => { classified++; return { results: [] }; };
+  ctx.net.request = async ({ body }) => {
+    const { playlists } = JSON.parse(JSON.parse(body).messages[1].content);
+    batches.push(playlists);
+    const results = [
+      { id: 'p1', description: '  轻柔\n专注  ' },
+      { id: 'p2', description: '重复一' }, { id: 'p2', description: '重复二' },
+      { id: 'p3', description: ' ' }, { id: 'p9', description: '无关说明' },
+    ];
+    const content = batches.length === 1 ? JSON.stringify({ results }) : '返回格式错误';
+    return { status: 200, data: { choices: [{ message: { content } }] } };
+  };
+  await service.scanAndPreview();
+  await service.scanAndPreview();
+  assert.equal(classified, 2);
+  assert.deepEqual(batches[1].map((p) => p.name), ['【AI】90后', '【AI】专题']);
+  assert.deepEqual((await service.db.getSettings()).playlistRules, { 2: { description: '轻柔 专注' } });
+});
+
+test('本地模式、设置页刷新不生成说明，主动重判才补齐，生成过程中保存的手动说明优先', async (t) => {
+  const { service, ctx } = await fixture(t);
+  const { db } = service;
+  await db.saveSettings({ classifierMode: 'local' });
+  let requests = 0;
+  ctx.net.request = async () => {
+    requests++;
+    await db.saveSettings({ playlistRules: { 2: { description: '刚手动输入的说明' } }, localThreshold: 0.64 });
+    const results = [1, 2, 3].map((i) => ({ id: 'p' + i, description: '自动生成' + i }));
+    return { status: 200, data: { choices: [{ message: { content: JSON.stringify({ results }) } }] } };
+  };
+  await service.getPlaylistGroupOptions(true);
+  const snap = await service.scanAndPreview();
+  assert.equal(requests, 0);
+  let profiles;
+  service.llmClient.classifyBatch = async (_model, items, targets) => {
+    profiles = targets;
+    return { results: [{ id: items[0].trackKey, playlists: ['2', '3'], confidence: 0.9 }] };
+  };
+  await service.reclassifyItemsWithLlm([snap.predictions[0]]);
+  assert.equal(requests, 1);
+  assert.equal(profiles[0].description, '刚手动输入的说明');
+  assert.equal(profiles[1].description, '自动生成2');
+  const saved = await db.getSettings();
+  assert.equal(saved.localThreshold, 0.64);
+  assert.equal(saved.playlistRules[2].description, '刚手动输入的说明');
+  service.checkPreviewGroups(saved);
+});
+
+test('已有分类无需重判时，AI 整理仍可为新建空歌单批量补齐说明，失败不回写，取消时停止', async (t) => {
+  const { service, lists } = await fixture(t);
+  lists[1].ids = [1];
+  for (let id = 5; id <= 18; id++) lists[id] = { name: '【AI】测试' + id, ids: [] };
+  await service.db.saveSettings({ classifierMode: 'cloud', playlistGroups: { 4: 'exclusive' } });
+  const batches = [];
+  service.llmClient.describePlaylists = async (_profile, batch) => {
+    batches.push(batch.length);
+    if (batches.length === 2) throw new Error('测试故障');
+    return new Map(batch.map((p) => [p.listId, '适合' + p.name]));
+  };
+  const snap = await service.scanAndPreview(null, null, { full: true });
+  assert.deepEqual(batches, [12, 5]);
+  assert.equal(snap.predictions.length, 0);
+  assert.equal(Object.keys((await service.db.getSettings()).playlistRules).length, 12);
+  service.llmClient.describePlaylists = async () => { throw new DOMException('中止', 'AbortError'); };
+  await assert.rejects(service.scanAndPreview(null, null, { full: true }), { name: 'AbortError' });
 });

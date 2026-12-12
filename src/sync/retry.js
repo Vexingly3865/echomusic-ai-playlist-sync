@@ -1,8 +1,5 @@
-import { evaluateKeywordRules } from '../classifier/rules.js';
-import { extractTrackFeature } from '../classifier/features.js';
-
 // 用最新差异与原失败明细取交集，绝不把本次发现的其他增删带入重试。
-export function buildRetryPlan({ runId, rows, library, albumCache, playlistStore }) {
+export function buildRetryPlan({ runId, rows, library, playlistStore }) {
   const { userId, diff, profiles, likedData } = library;
   const byId = new Map(profiles.filter((p) => p.enabled !== false).map((p) => [p.listId, p]));
   const candidates = new Map(diff.toClassify.map((item) => [item.track.trackKey, item]));
@@ -27,9 +24,6 @@ export function buildRetryPlan({ runId, rows, library, albumCache, playlistStore
       const track = candidate.track;
       if (playlistStore?.favoritesLoaded && typeof playlistStore.isFavoriteSong === 'function' &&
           !playlistStore.isFavoriteSong({ mixSongId: track.mixId, hash: track.hash, id: track.mixId || track.hash })) continue;
-      const rules = evaluateKeywordRules(extractTrackFeature(track, albumCache), profiles);
-      if (rules.keywordBoosts.get(row.listId)?.excluded) continue;
-      if (rules.matchedExclusive.length && rules.matchedExclusive[0].listId !== row.listId) continue;
       if (!additions.has(row.listId)) additions.set(row.listId, { listId: row.listId, listName: profile.name, tracks: [] });
       additions.get(row.listId).tracks.push(track);
     } else continue;

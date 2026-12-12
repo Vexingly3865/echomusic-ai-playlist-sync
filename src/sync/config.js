@@ -59,8 +59,8 @@ function sections(data) {
     result.playlistRules = {};
     for (const [id, rule] of Object.entries(rules)) {
       check(/^[a-zA-Z0-9][\w-]{0,127}$/.test(id) && rule && typeof rule === 'object');
-      result.playlistRules[id] = Object.fromEntries(['description', 'keywords', 'excludeKeywords']
-        .filter((key) => Object.hasOwn(rule, key)).map((key) => [key, string(rule[key], 500)]));
+      const description = Object.hasOwn(rule, 'description') ? string(rule.description, 500).trim() : '';
+      if (description) result.playlistRules[id] = { description };
     }
   }
   if (Object.hasOwn(data, 'ignoredTracks')) {
@@ -126,7 +126,7 @@ export class ConfigSync {
 
   async setAuto(enabled) {
     const state = await this.status();
-    if (enabled && (!this.session || !state.scope?.length)) throw new SyncError('请先手动同步模型或分组，并解锁本机连接');
+    if (enabled && (!this.session || !state.scope?.length)) throw new SyncError('请先手动同步模型、歌单分组或说明，并解锁本机连接');
     await this.db.setKv(STATUS_KEY, { ...state, auto: enabled });
   }
 
@@ -141,9 +141,9 @@ export class ConfigSync {
     return !!prior && (await revision(prior.text)) === state.revision;
   }
 
-  async afterSave() {
+  async afterSave(changedSection = null) {
     const state = await this.status();
-    if (!state.auto) return;
+    if (!state.auto || (changedSection && !state.scope?.includes(changedSection))) return;
     if (!this.session) throw new SyncError('配置已保存到本机，请先解锁云同步');
     const { connection, phrase } = this.session;
     const plan = await this.preview('upload', connection, phrase);
