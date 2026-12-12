@@ -6,7 +6,7 @@
 <style>
   /* 模拟宿主的纵向 flex 容器与表单样式重置。普通块级容器无法复现宽度塌缩。 */
   .plugin-settings-content { display: flex; flex-direction: column; }
-  select { appearance: none; }
+  select, input { appearance: none; }
 </style>
 <div class="plugin-settings-content">
   <div class="aips-settings-root">
@@ -16,11 +16,12 @@
         <button class="aips-btn aips-btn-primary">保存设置</button>
       </div>
       <div class="aips-setting-tabs">
-        <button>歌单分组</button><button>分类引擎</button><button>忽略清单</button>
+        <button>歌单分组</button><button>分类引擎</button><button>忽略清单</button><button>云同步</button>
       </div>
     </div>
     <div class="aips-settings-pane">
       <select class="aips-input" aria-label="分组方式"><option>自动识别</option></select>
+      <label class="aips-cloud-option"><input type="checkbox" checked>分类引擎与模型方案</label>
     </div>
   </div>
 </div>
@@ -37,6 +38,9 @@
   }
   if (getComputedStyle(panel.querySelector('select')).appearance === 'none') {
     errors.push('下拉箭头不可见');
+  }
+  if (getComputedStyle(panel.querySelector('input')).appearance === 'none') {
+    errors.push('云同步复选框不可见');
   }
   document.querySelector('output').textContent = errors.join('。') || 'PASS';
   if (errors.length) throw new Error(errors.join('。'));

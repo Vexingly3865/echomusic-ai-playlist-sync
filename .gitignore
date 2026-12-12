@@ -8,6 +8,10 @@ docs/
 *.sqlite-shm
 .env
 .env.*
+ai-playlist-sync.settings.enc.json
+*.local.json
+webdav*.json
+.webdav*
 
 # 依赖与系统临时文件
 node_modules/

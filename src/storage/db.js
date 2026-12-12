@@ -180,25 +180,32 @@ export class PluginDatabase {
 
   // ---------- KV & Settings ----------
 
-  async getKv(key, fallback = null) {
+  async getKv(key, fallback = null, strict = false) {
     await this._ensureOpen();
     const res = await this.db.get('SELECT value_json FROM kv_store WHERE key = ?', [key]);
+    if (strict && !res?.ok) throw new Error('读取本机配置失败');
     if (!res?.ok || !res.row) return fallback;
+    if (strict) return JSON.parse(res.row.value_json);
     return safeParse(res.row.value_json, fallback);
+  }
+
+  _kvStatement(key, value) {
+    return {
+      sql: `INSERT INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      params: [key, JSON.stringify(value), Date.now()],
+    };
   }
 
   async setKv(key, value) {
     await this._ensureOpen();
-    const res = await this.db.run(
-      `INSERT INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-      [key, JSON.stringify(value), Date.now()]
-    );
+    const { sql, params } = this._kvStatement(key, value);
+    const res = await this.db.run(sql, params);
     if (!res?.ok) throw new Error(res?.error || `保存配置 ${key} 失败`);
   }
 
-  async getSettings() {
-    const saved = await this.getKv('settings', {});
+  async getSettings(strict = false) {
+    const saved = await this.getKv('settings', {}, strict);
     return { ...DEFAULT_SETTINGS, ...(saved || {}) };
   }
 
@@ -484,9 +491,10 @@ export class PluginDatabase {
 
   // ---------- Ignored Tracks ----------
 
-  async getIgnoredTracks() {
+  async getIgnoredTracks(strict = false) {
     await this._ensureOpen();
-    const res = await this.db.all('SELECT * FROM ignored_tracks ORDER BY created_at DESC', [], { limit: 2000 });
+    const res = await this.db.all('SELECT * FROM ignored_tracks ORDER BY created_at DESC, track_key', [], { limit: strict ? 2001 : 2000 });
+    if (strict && !res?.ok) throw new Error('无法读取忽略清单');
     if (!res?.ok) return [];
     return res.rows.map((r) => ({
       trackKey: r.track_key,
@@ -516,9 +524,10 @@ export class PluginDatabase {
 
   // ---------- LLM Profiles ----------
 
-  async getLlmProfiles() {
+  async getLlmProfiles(strict = false) {
     await this._ensureOpen();
-    const res = await this.db.all('SELECT * FROM llm_profiles ORDER BY updated_at DESC', [], { limit: 100 });
+    const res = await this.db.all('SELECT * FROM llm_profiles ORDER BY updated_at DESC, id', [], { limit: strict ? 101 : 100 });
+    if (strict && !res?.ok) throw new Error('无法读取模型方案');
     if (!res?.ok) return [];
     return res.rows.map((r) => ({
       id: r.id,
@@ -535,10 +544,9 @@ export class PluginDatabase {
     }));
   }
 
-  async saveLlmProfile(profile) {
-    await this._ensureOpen();
-    const res = await this.db.run(
-      `INSERT INTO llm_profiles (
+  _profileStatement(profile) {
+    return {
+      sql: `INSERT INTO llm_profiles (
         id, name, provider_type, base_url, api_key, model,
         temperature, max_tokens, timeout_ms, extra_system_prompt, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -553,7 +561,7 @@ export class PluginDatabase {
         timeout_ms = excluded.timeout_ms,
         extra_system_prompt = excluded.extra_system_prompt,
         updated_at = excluded.updated_at`,
-      [
+      params: [
         String(profile.id),
         String(profile.name || profile.model || '未命名模型'),
         String(profile.providerType || 'openai-compatible'),
@@ -565,9 +573,47 @@ export class PluginDatabase {
         Number(profile.timeoutMs ?? 60000),
         String(profile.extraSystemPrompt || ''),
         Date.now(),
-      ]
-    );
+      ],
+    };
+  }
+
+  async saveLlmProfile(profile) {
+    await this._ensureOpen();
+    const { sql, params } = this._profileStatement(profile);
+    const res = await this.db.run(sql, params);
     if (!res?.ok) throw new Error(res?.error || '保存大模型配置失败');
+  }
+
+  // 仅替换明确选择的配置项。清空和重建必须在同一事务内，避免中途失败丢失密钥。
+  async restoreConfig({ models, playlistGroups, ignoredTracks }) {
+    const settings = await this.getSettings(true);
+    const statements = [];
+    if (models) {
+      settings.classifierMode = models.classifierMode;
+      settings.activeLlmProfileId = models.activeLlmProfileId;
+      statements.push(
+        { sql: 'DELETE FROM llm_profiles', params: [] },
+        { sql: "DELETE FROM kv_store WHERE key GLOB 'remote_models:*'", params: [] },
+        ...models.profiles.map((profile) => this._profileStatement(profile))
+      );
+    }
+    if (playlistGroups) settings.playlistGroups = playlistGroups;
+    if (models || playlistGroups) statements.push(this._kvStatement('settings', settings));
+    if (ignoredTracks) {
+      statements.push({ sql: 'DELETE FROM ignored_tracks', params: [] });
+      // 合并多行以适应宿主的单次事务语句数量限制。
+      for (let i = 0; i < ignoredTracks.length; i += 80) {
+        const rows = ignoredTracks.slice(i, i + 80);
+        statements.push({
+          sql: 'INSERT INTO ignored_tracks (track_key, hash, mix_id, name, reason, created_at) VALUES ' +
+            rows.map(() => '(?, ?, ?, ?, ?, ?)').join(', '),
+          params: rows.flatMap((t) => [t.trackKey, t.hash, t.mixId, t.name, t.reason, t.createdAt]),
+        });
+      }
+    }
+    const result = await this.db.transaction(statements);
+    if (!result?.ok) throw new Error('恢复配置失败');
+    return settings;
   }
 
   async deleteLlmProfile(id) {

@@ -1,5 +1,6 @@
 import { DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, PLAYLIST_GROUPS } from '../constants.js';
 import { splitArtistAndTitle } from '../classifier/features.js';
+import { createCloudSync } from './CloudSync.js';
 
 const PROVIDERS = {
   OpenAI: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
@@ -18,6 +19,9 @@ const ICONS = {
   music: 'M9 17V6l11-2v11M9 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm11-2a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
   cloud: 'M10 4c1 5 2 6 7 7-5 1-6 2-7 7-1-5-2-6-7-7 5-1 6-2 7-7ZM19 3v4m2-2h-4m1 10v6m-3-3h6',
   local: 'M5 4h14q2 0 2 2v9q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM9 21h6m-3-4v4',
+  webdav: 'M7 18a5 5 0 0 1-.6-10A6 6 0 0 1 18 9a4.5 4.5 0 1 1 0 9H7Z',
+  upload: 'M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4',
+  download: 'M12 3v13m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4',
   info: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 11v5m0-9v.25',
   plus: 'M5 12h14M12 5v14',
   trash: 'M4 6h16M9 6V3h6v3m3 0-1 15H7L6 6m4 4v7m4-7v7',
@@ -105,7 +109,7 @@ export function createSettingsPanel(ctx, service) {
           await selectProfile(active.value?.id || profiles.value[0].id);
           ignoredTracks.value = await service.db.getIgnoredTracks();
           playlists.value = await service.getPlaylistGroupOptions();
-          if (!playlists.value.length && settings.classifierMode === 'cloud') tab.value = 'engine';
+          if (tab.value === 'groups' && !playlists.value.length && settings.classifierMode === 'cloud') tab.value = 'engine';
           markSaved();
         } catch (err) {
           loadError.value = err?.message || String(err);
@@ -114,6 +118,7 @@ export function createSettingsPanel(ctx, service) {
         }
       };
       onMounted(loadAll);
+      const cloud = createCloudSync(ctx, service, { button, icon, hint, hasChanges, reload: loadAll });
 
       const save = async () => {
         saving.value = true;
@@ -291,7 +296,7 @@ export function createSettingsPanel(ctx, service) {
           h('div', { class: 'aips-field' }, [
             h('span', null, 'API Key'),
             h('div', { class: 'aips-key-field' }, [
-              field('apiKey', 'API Key', '密钥仅保存在本机，Ollama 可留空', {
+              field('apiKey', 'API Key', '密钥默认保存在本机，Ollama 可留空', {
                 type: showApiKey.value ? 'text' : 'password', autocomplete: 'off',
               }),
               button('', () => { showApiKey.value = !showApiKey.value; }, {
@@ -388,24 +393,30 @@ export function createSettingsPanel(ctx, service) {
           { id: 'groups', title: '歌单分组', render: renderGroups },
           { id: 'engine', title: '分类引擎', render: renderEngine },
           { id: 'ignored', title: '忽略清单', render: renderIgnored },
+          { id: 'sync', title: '云同步', render: cloud.render },
         ];
         return h('div', { class: 'aips-settings-root' }, [
           h('div', { class: 'aips-settings-topbar' }, [
             h('div', { class: 'aips-settings-heading' }, [
               h('h2', null, [icon('sliders', 21), '歌单整理设置']),
               hasChanges.value ? h('span', { class: 'aips-pending' }, '未保存') : null,
-              button(saving.value ? '保存中…' : '保存设置', save, {
-                class: 'aips-btn-primary', icon: 'check', disabled: saving.value,
-              }),
+              tab.value !== 'sync' || hasChanges.value ? button(saving.value ? '保存中…' : '保存设置', save, {
+                class: 'aips-btn-primary', icon: 'check', disabled: saving.value || !!cloud.busy.value,
+              }) : null,
             ]),
             h('div', { class: 'aips-setting-tabs' }, tabs.map((t) =>
               h('button', {
                 type: 'button', key: t.id, 'aria-pressed': tab.value === t.id,
-                onClick: () => { tab.value = t.id; showApiKey.value = false; },
+                disabled: !!cloud.busy.value,
+                onClick: () => {
+                  if (tab.value === 'sync' && t.id !== 'sync') cloud.resetPreview();
+                  tab.value = t.id;
+                  showApiKey.value = false;
+                },
               }, t.title)
             )),
           ]),
-          h('fieldset', { class: 'aips-setting-body', disabled: saving.value }, [
+          h('fieldset', { class: 'aips-setting-body', disabled: saving.value || !!cloud.busy.value }, [
             tabs.find((t) => t.id === tab.value).render(),
           ]),
         ]);
