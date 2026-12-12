@@ -8,6 +8,7 @@ import { buildTrainingDataset, LocalPlaylistModel } from './classifier/localMode
 import { ClassificationOrchestrator } from './classifier/index.js';
 import { LlmClient } from './classifier/llmClient.js';
 import { executeSyncPlan, rollbackSyncRun } from './sync/runner.js';
+import { auditSuggestions, buildAuditPlan, inspectLibrary } from './sync/health.js';
 import { buildRetryPlan } from './sync/retry.js';
 import { ConfigSync } from './sync/config.js';
 
@@ -508,6 +509,106 @@ export class AiPlaylistSyncService {
     if (snap.profiles.some((p) => snap.playlistGroups?.[p.listId] !== settings.playlistGroups?.[p.listId])) {
       throw new Error('歌单分组已更改，请重新点击「一键整理歌单」并确认最新预览');
     }
+  }
+
+  // ---------- 歌单体检 ----------
+  async checkHealth(report = () => {}, signal = null) {
+    return this.withSyncLock(async () => {
+      this.health = null;
+      this.lastSnapshot = null;
+      const settings = await this.db.getSettings(true);
+      this.kugou.updateSettings(settings);
+      const library = await this.readLibrary(settings, { full: true, report, signal });
+      const { candidates, ...issues } = inspectLibrary(library, this.ctx.stores?.playlist);
+      const { profiles, userId, diff } = library;
+      this.health = {
+        profiles, userId, candidates, changes: [], groups: JSON.stringify(settings.playlistGroups),
+        rules: JSON.stringify(settings.playlistRules),
+      };
+      const scopes = profiles.map((p) => ({
+        listId: p.listId, name: p.name, count: candidates.filter((c) => c.existing.some((l) => l.listId === p.listId)).length,
+      }));
+      return { issues, scopes, total: candidates.length, liked: diff.likedCount, warning: diff.circuitBreaker.reason };
+    });
+  }
+
+  async auditSettings() {
+    const health = this.health;
+    if (!health) throw new Error('请先重新体检');
+    const settings = await this.db.getSettings(true);
+    if (health.groups !== JSON.stringify(settings.playlistGroups) || health.rules !== JSON.stringify(settings.playlistRules)) {
+      throw new Error('歌单分组或说明已变化，请重新体检');
+    }
+    return settings;
+  }
+
+  async auditSongs(listId = '', { onProgress, signal } = {}) {
+    return this.withSyncLock(async () => {
+      const settings = await this.auditSettings();
+      const health = this.health;
+      health.changes = [];
+      const chosen = health.candidates.filter((c) => !listId || c.existing.some((p) => p.listId === listId));
+      if (!chosen.length) throw new Error('没有符合条件的旧歌');
+      const llmProfile = await this.getActiveLlmProfile(settings);
+      if (!llmProfile?.model || !llmProfile.baseUrl || (!llmProfile.apiKey && llmProfile.baseUrl === DEFAULT_LLM_PROFILE.baseUrl)) {
+        throw new Error('请先在设置中配置可用的大模型');
+      }
+      if (String(await this.kugou.getCurrentUserId(signal)) !== String(health.userId)) throw new Error('账号已切换，请重新体检');
+      await this.completeDescriptions(settings, health.profiles, llmProfile, null, signal);
+      health.rules = JSON.stringify(settings.playlistRules);
+      const albums = await this.db.getAlbumCacheMap();
+      const limit = Math.max(1, Math.floor(Number(settings.llmBatchSize)) || 18);
+      let answered = 0;
+      let stopped = false;
+      for (let i = 0; i < chosen.length; i += limit) {
+        onProgress?.(i, chosen.length);
+        const batch = chosen.slice(i, i + limit);
+        const items = batch.map((item) => ({
+          audit: true, track: item.track, trackKey: item.trackKey, feature: extractTrackFeature(item.track, albums),
+          existingPlaylists: item.existing,
+        }));
+        try {
+          if (signal?.aborted) throw new DOMException('已停止复查', 'AbortError');
+          const { results } = await this.llmClient.classifyBatch(llmProfile, items, health.profiles, signal);
+          const result = auditSuggestions(batch, results, health.profiles);
+          answered += result.answered;
+          health.changes.push(...result.changes);
+        } catch (err) {
+          if (err?.name !== 'AbortError' && !i) throw err;
+          stopped = true;
+          break;
+        }
+      }
+      return {
+        answered, total: chosen.length, stopped,
+        changes: health.changes.map((p) => ({
+          key: p.trackKey, title: p.track.name, from: p.existing.map((x) => x.name),
+          add: p.add.map((x) => x.name), remove: p.remove.map((x) => x.name), reason: p.reason,
+        })),
+      };
+    });
+  }
+
+  async applyAudit(keys) {
+    return this.withSyncLock(async () => {
+      const settings = await this.auditSettings();
+      const health = this.health;
+      const selected = new Set(keys);
+      const changes = health.changes.filter((c) => selected.has(c.trackKey));
+      if (!changes.length || changes.length !== selected.size) throw new Error('请重新核对复查建议');
+      const live = await this.readLibrary(settings, { full: true, expectedUser: health.userId });
+      const identity = (profiles) => JSON.stringify(profiles.map((p) => [p.listId, p.globalId, p.name, p.dimensionGroup]).sort());
+      if (identity(live.profiles) !== identity(health.profiles)) throw new Error('歌单信息已变化，请重新体检');
+      const { candidates } = inspectLibrary(live, this.ctx.stores?.playlist);
+      const plan = buildAuditPlan(live, candidates, changes);
+      plan.prefix = settings.prefix;
+      await this.auditSettings();
+      this.health = null;
+      this.lastSnapshot = null;
+      return executeSyncPlan({
+        ctx: this.ctx, db: this.db, kugouClient: this.kugou, plan, profiles: live.profiles, settings,
+      });
+    });
   }
 
   // ---------- 整理记录 ----------

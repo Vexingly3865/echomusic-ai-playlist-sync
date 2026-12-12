@@ -1,4 +1,5 @@
 import { DIMENSION_LABELS } from '../constants.js';
+import { createHealthPanel } from './HealthPanel.js';
 import { createRunDetails, groupByTrack } from './RunDetails.js';
 
 const RUN_STATUS = {
@@ -152,6 +153,7 @@ export function createMainPage(ctx, service, { openSettings }) {
       const handleScanPreview = async (full = false) => {
         if (busy.value) return;
         busy.value = true;
+        health.reset();
         reviewOnly.value = false;
         targetTab.value = '';
         songQuery.value = '';
@@ -277,6 +279,44 @@ export function createMainPage(ctx, service, { openSettings }) {
         return { removals, addEntries, ignores };
       });
 
+      const finish = (res, likedCount, warnings) => {
+        const songs = groupByTrack(res.items);
+        const updatedPlaylists = new Set(
+          res.items.filter((i) => i.status === 'ok' && (i.action === 'add' || i.action === 'remove'))
+            .map((i) => String(i.listId))
+        );
+        // 只统计成功的实际变动。同一首歌写入多张歌单时，分别展示歌曲数与操作数。
+        const added = songs.filter((s) => s.added.length).length;
+        const removed = songs.filter((s) => s.removed.length).length;
+        const ignored = songs.filter((s) => s.ignored).length;
+        const failed = res.failedAdds.length;
+        previewOpen.value = false;
+        organizeReport.value = {
+          runId: res.runId,
+          status: failed ? 'partial' : 'completed',
+          likedCount,
+          playlistCount: updatedPlaylists.size,
+          added, removed, ignored, failed,
+          actualAdd: res.actualAdd,
+          actualRemove: res.actualRemove,
+          songs,
+          expanded: false,
+          warnings,
+        };
+        if (failed) ctx.toast.warning(`${failed} 条新增失败，请查看明细`);
+        else ctx.toast.success('整理完成');
+      };
+
+      const health = createHealthPanel(ctx, service, {
+        busy, statusText, refreshHistory, finish,
+        resetHome: () => {
+          previewOpen.value = false;
+          organizeReport.value = null;
+          snapshot.value = null;
+          picked.value.clear();
+        },
+      });
+
       const handleConfirmPreviewExecute = async () => {
         if (!snapshot.value || busy.value) return;
         busy.value = true;
@@ -284,31 +324,7 @@ export function createMainPage(ctx, service, { openSettings }) {
         try {
           const snap = snapshot.value;
           const res = await service.runConfirmedSync();
-          const songs = groupByTrack(res.items);
-          const updatedPlaylists = new Set(
-            res.items.filter((i) => i.status === 'ok' && (i.action === 'add' || i.action === 'remove'))
-              .map((i) => String(i.listId))
-          );
-          // 只统计成功的实际变动。同一首歌写入多张歌单时，分别展示歌曲数与操作数。
-          const added = songs.filter((s) => s.added.length).length;
-          const removed = songs.filter((s) => s.removed.length).length;
-          const ignored = songs.filter((s) => s.ignored).length;
-          const failed = res.failedAdds.length;
-          previewOpen.value = false;
-          organizeReport.value = {
-            runId: res.runId,
-            status: failed ? 'partial' : 'completed',
-            likedCount: snap.liked.tracks.length,
-            playlistCount: updatedPlaylists.size,
-            added, removed, ignored, failed,
-            actualAdd: res.actualAdd,
-            actualRemove: res.actualRemove,
-            songs,
-            expanded: false,
-            warnings: snap.warnings || [],
-          };
-          if (failed) ctx.toast.warning(`${failed} 条新增失败，请查看明细`);
-          else ctx.toast.success('整理完成');
+          finish(res, snap.liked.tracks.length, snap.warnings || []);
         } catch (err) {
           ctx.toast.danger(`同步失败：${err?.message || String(err)}`);
         } finally {
@@ -341,6 +357,7 @@ export function createMainPage(ctx, service, { openSettings }) {
         } finally {
           // 部分完成也会改变可撤销的范围，丢弃旧预览并从数据库刷新状态。
           if (organizeReport.value?.runId === runId) organizeReport.value = null;
+          health.reset();
           snapshot.value = null;
           previewOpen.value = false;
           await refreshHistory();
@@ -373,13 +390,17 @@ export function createMainPage(ctx, service, { openSettings }) {
                   disabled: busy.value,
                   onClick: () => handleScanPreview(false),
                 },
-                busy.value && !previewOpen.value ? '正在扫描与分类...' : '一键整理歌单'
+                busy.value && !health.checking.value && !previewOpen.value ? '处理中…' : '一键整理歌单'
               ),
               h('button', {
                 class: 'aips-btn aips-btn-hero-sub', disabled: busy.value,
                 title: '重新读取全部歌单，为待分类曲目重新生成推荐',
                 onClick: () => handleScanPreview(true),
               }, '完整扫描'),
+              h('button', {
+                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value && !health.checking.value,
+                onClick: health.checking.value ? health.stop : health.start,
+              }, health.checking.value ? '停止检查' : '歌单体检'),
             ]),
             !busy.value && (previewOpen.value || rep?.status === 'noop') &&
               (snapshot.value?.cachedPlaylistCount || snapshot.value?.cachedPredictionCount)
@@ -397,6 +418,7 @@ export function createMainPage(ctx, service, { openSettings }) {
                 : null,
           ]),
 
+          health.render(),
           rep ? renderOrganizeReport(rep) : null,
 
           // 按需展开的简洁预览确认区
@@ -744,6 +766,7 @@ export function createMainPage(ctx, service, { openSettings }) {
             ]),
             h('td', null, String(run.likedCountAfter || run.likedCountBefore)),
             h('td', null, [
+              run.summary?.audit ? h('span', { class: 'aips-muted aips-text-xs' }, 'AI 复查 · ') : null,
               run.summary?.retryOf ? h('span', { class: 'aips-muted aips-text-xs' }, '重试 · ') : null,
               `移出 ${run.actualRemove} / 新增 ${run.actualAdd}`,
               run.failed ? h('div', { class: 'aips-text-danger aips-text-xs' }, `失败 ${run.failed} 条`) : null,

@@ -873,3 +873,121 @@ test('批量重判后续批次错误时保留进度，普通扫描漏答保持�
   assert.deepEqual(predictions[1], original);
   assert.equal(service.syncBusy, false);
 });
+
+async function auditFixture(t) {
+  const f = await fixture(t);
+  const { ctx, lists, service } = f;
+  const settings = {
+    throttleMinMs: 0, throttleMaxMs: 0, classifierMode: 'local',
+    playlistGroups: { 2: 'scene', 3: 'era', 4: 'exclusive', 5: 'scene' },
+  };
+  lists[5] = { name: '【AI】运动', ids: [] };
+  await service.db.saveSettings(settings);
+  const [profile] = await service.db.getLlmProfiles();
+  await service.db.saveLlmProfile({ ...profile, apiKey: crypto.randomUUID() });
+  const writes = [];
+  const calls = [];
+  service.llmClient.describePlaylists = async () => new Map();
+  service.llmClient.classifyBatch = async (_profile, items, profiles) => {
+    calls.push(items.map((x) => x.track.fileId));
+    const prompt = buildClassificationMessages({ items, profiles });
+    assert.match(prompt[0].content, /复查旧歌/);
+    return { results: items.map((p) => ({
+      id: p.trackKey, playlists: p.track.fileId === 1 ? ['【AI】专题'] : ['【AI】运动', '【AI】90后'],
+      reason: '更符合当前分组',
+    })) };
+  };
+  service.kugou.addTracksRaw = async (id, tracks) => {
+    writes.push(['add', id, ...tracks.map((x) => x.fileId)]);
+    lists[id].ids.push(...tracks.map((x) => x.fileId));
+  };
+  ctx.kugou.playlist.deletePlaylistTrack = (id, files) => {
+    const ids = files.split(',').map(Number);
+    writes.push(['remove', id, ...ids]);
+    lists[id].ids = lists[id].ids.filter((x) => !ids.includes(x));
+    return { status: 1 };
+  };
+  return { ...f, writes, calls, settings };
+}
+
+test('体检不调用模型，按歌单区分重复、漏维、独占冲突与已取消红心，跳过重复及永久忽略项', async (t) => {
+  const { service, lists, ctx, calls, writes } = await auditFixture(t);
+  lists[2].ids.push(7);
+  const api = ctx.kugou.playlist;
+  const read = api.getPlaylistTracksNew;
+  api.getPlaylistTracksNew = (id) => {
+    const res = read(id);
+    if (id === '2') {
+      res.data.info.push({ ...rawTrack(2), fileid: 23 });
+      res.data.count++;
+    }
+    return res;
+  };
+  await service.db.addIgnoredTrack(normalizeRemoteTrack(rawTrack(3)), '测试');
+  const report = await service.checkHealth();
+  assert.deepEqual(report.issues.duplicates.map((p) => p.track.fileId), [23]);
+  assert.deepEqual(report.issues.missing.map((p) => p.track.fileId), [4]);
+  assert.deepEqual(report.issues.unliked.map((p) => p.track.fileId), [7]);
+  assert.deepEqual(report.issues.conflicts.map((p) => p.track.fileId), [1]);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(writes, []);
+  assert.equal(report.total, 1);
+  await service.auditSongs();
+  assert.deepEqual(calls, [[1]]);
+  assert.deepEqual(writes, []);
+});
+
+test('旧歌复查按范围生成建议，勾选后才写入，先新增再移出且可整批撤销', async (t) => {
+  const { service, lists, writes, calls } = await auditFixture(t);
+  const report = await service.checkHealth();
+  assert.equal(report.total, 3);
+  const result = await service.auditSongs('3');
+  assert.deepEqual(calls, [[1, 2]]);
+  assert.equal(result.answered, 2);
+  assert.deepEqual(writes, []);
+  const row = result.changes.find((r) => r.title.endsWith('2'));
+  assert.deepEqual(row.remove, ['【AI】工作']);
+  assert.deepEqual(row.add, ['【AI】运动']);
+  await assert.rejects(service.applyAudit([]), /核对/);
+  await assert.rejects(service.applyAudit(['unknown']), /核对/);
+  const sync = await service.applyAudit([row.key]);
+  assert.deepEqual(writes, [['add', '5', 2], ['remove', '2', 2]]);
+  assert.equal((await service.db.getSyncRuns())[0].summary.audit, true);
+  assert.equal(sync.actualRemove, 1);
+  assert.equal(sync.actualAdd, 1);
+  await service.rollbackRun(sync.runId);
+  assert.ok(lists[2].ids.includes(2));
+  assert.deepEqual(lists[5].ids, []);
+});
+
+test('复查建议的新目标未接收时不删除原歌单，错误明细可追溯', async (t) => {
+  const { service, lists, writes } = await auditFixture(t);
+  await service.checkHealth();
+  const result = await service.auditSongs('3');
+  service.kugou.addTracksRaw = async () => {};
+  await assert.rejects(service.applyAudit(result.changes.map((r) => r.key)), /已保留原歌单/);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(lists[2].ids, [1, 2, 3]);
+  const [run] = await service.db.getSyncRuns();
+  assert.equal(run.failed, 1);
+  assert.equal(run.actualRemove, 0);
+});
+
+test('复查跳过漏答、无效目标和维度缺失，执行前歌单或手动分组变化时停止', async (t) => {
+  const { service, lists, writes, settings } = await auditFixture(t);
+  await service.checkHealth();
+  const classify = service.llmClient.classifyBatch;
+  service.llmClient.classifyBatch = async (_profile, items) => ({ results: [
+    { id: items[0].trackKey, playlists: ['3'] },
+    { id: items[1].trackKey, playlists: ['2', '3', '未知'] },
+  ] });
+  assert.equal((await service.auditSongs()).answered, 0);
+  service.llmClient.classifyBatch = classify;
+  const result = await service.auditSongs();
+  const keys = result.changes.map((r) => r.key);
+  lists[5].ids.push(2);
+  await assert.rejects(service.applyAudit(keys), /红心状态已变化/);
+  await service.db.saveSettings({ playlistGroups: { ...settings.playlistGroups, 2: 'era' } });
+  await assert.rejects(service.applyAudit(keys), /分组或说明已变化/);
+  assert.deepEqual(writes, []);
+});

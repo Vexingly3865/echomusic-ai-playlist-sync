@@ -356,6 +356,25 @@
   font-weight: 600;
 }
 
+.aips-health { font-size: 13px; overflow-wrap: anywhere; }
+.aips-health .aips-card-header { margin-bottom: 4px; }
+.aips-health-rows { padding: 10px 0; }
+.aips-health-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--aips-border);
+}
+.aips-health-row strong { font-weight: 550; }
+.aips-health-row.aips-pick { flex-wrap: nowrap; align-items: flex-start; }
+.aips-audit-info { display: grid; min-width: 0; gap: 4px; }
+.aips-audit-controls, .aips-audit-list { display: grid; gap: 10px; margin-top: 14px; }
+.aips-audit-controls { padding: 14px; background: var(--aips-subtle-bg); border-radius: 10px; }
+.aips-audit-controls .aips-input { min-width: 0; max-width: 300px; flex: 1 1 180px; }
+.aips-audit-info .aips-text-primary { color: var(--aips-primary-text); }
+.aips-health .aips-change-pages { margin-top: 8px; }
 .aips-target-tabs {
   display: flex;
   min-width: 0;
@@ -384,7 +403,8 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.aips-target-tab[aria-selected="true"] {
+.aips-target-tab[aria-selected="true"],
+.aips-target-tab[aria-pressed="true"] {
   color: var(--aips-primary-text);
   border-bottom-color: var(--aips-primary);
   font-weight: 600;

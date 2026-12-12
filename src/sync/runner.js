@@ -1,5 +1,6 @@
 import { randomJitter, sleepAbortable } from '../kugou/client.js';
 import { buildMatchKeySet, checkCircuitBreaker, hasTrackMatch } from '../kugou/diff.js';
+import { verifyAuditTargets } from './health.js';
 import { buildPinRestoreOrder, verifyRelativeOrderPreserved } from '../kugou/order.js';
 
 function makeRunId() {
@@ -152,7 +153,7 @@ export async function executeSyncPlan({
 
   const signal = taskHandle.signal;
   const runItemsLog = [];
-  const context = { userId: plan.userId, retryOf: plan.retryOf };
+  const context = { userId: plan.userId, retryOf: plan.retryOf, audit: plan.audit };
   const retryIds = new Map((plan.retryItems || []).map((row) => [
     [row.action, row.listId, row.trackKey].join(':'), row.id,
   ]));
@@ -250,64 +251,67 @@ export async function executeSyncPlan({
     const minMs = Number(settings.throttleMinMs ?? 300);
     const maxMs = Number(settings.throttleMaxMs ?? 600);
 
-    for (const [listId, group] of delByList) {
-      if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
-      updateTaskItem(listId, { status: 'running', detail: `正在清理 ${group.items.length} 首...` });
-
-      // 二次复核：仅删除仍在该歌单且确实应删的条目
-      const livePl = await kugouClient.readPlaylistTracks(listId, group.listName, signal);
-      const liveByFileId = new Map(livePl.tracks.map((t) => [String(t.fileId), t]));
-
-      const validItems = group.items.filter((it) => {
-        const liveTrack = liveByFileId.get(String(it.fileId));
-        if (!liveTrack || liveTrack.trackKey !== it.track.trackKey) return false;
-        if (it.reasonType === 'exclusive_conflict' && !hasTrackMatch(liveTrack, exclusiveSet)) return false;
-        if (it.reasonType === 'unliked' && hasTrackMatch(liveTrack, likedKeySet)) {
-          // 用户在预览后又补点了红心 -> 跳过删除！
-          return false;
-        }
-        return true;
-      });
-
-      for (let i = 0; i < validItems.length; i += delBatchSize) {
+    const removePlanned = async () => {
+      for (const [listId, group] of delByList) {
         if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
-        const chunk = validItems.slice(i, i + delBatchSize);
-        const fileIds = chunk.map((c) => c.fileId);
+        updateTaskItem(listId, { status: 'running', detail: `正在清理 ${group.items.length} 首...` });
 
-        let verified;
-        let failure;
-        try {
-          verified = await kugouClient.deleteTracksVerified(listId, group.listName, fileIds, signal);
-          if (verified.remaining) {
-            failure = new Error(`歌单『${group.listName}』仍有 ${verified.remaining} 首未移出，请在整理记录中核对`);
+        // 二次复核：仅删除仍在该歌单且确实应删的条目
+        const livePl = await kugouClient.readPlaylistTracks(listId, group.listName, signal);
+        const liveByFileId = new Map(livePl.tracks.map((t) => [String(t.fileId), t]));
+
+        const validItems = group.items.filter((it) => {
+          const liveTrack = liveByFileId.get(String(it.fileId));
+          if (!liveTrack || liveTrack.trackKey !== it.track.trackKey) return false;
+          if (it.reasonType === 'exclusive_conflict' && !hasTrackMatch(liveTrack, exclusiveSet)) return false;
+          if (it.reasonType === 'unliked' && hasTrackMatch(liveTrack, likedKeySet)) {
+            // 用户在预览后又补点了红心 -> 跳过删除！
+            return false;
           }
-        } catch (err) {
-          if (err?.name === 'AbortError') throw err;
-          failure = err;
-        }
-        for (const c of chunk) {
-          const removed = verified?.removed.has(Number(c.fileId));
-          if (removed) actualRemove++;
-          runItemsLog.push({
-            runId, action: 'remove', listId, listName: group.listName, trackKey: c.track.trackKey,
-            track: removed ? c.track : { ...c.track, reasonType: c.reasonType },
-            status: removed ? 'ok' : 'failed',
-            error: removed ? '' : failure?.message || '未能确认删除结果，请重新扫描',
-          });
-        }
-        completedOps += chunk.length;
-        await saveProgress();
-        if (failure) throw failure;
-        updateTaskItem(listId, { status: 'running', detail: `已清理 ${Math.min(i + chunk.length, validItems.length)}/${validItems.length}` });
-        if (i + delBatchSize < validItems.length) {
-          await sleepAbortable(randomJitter(minMs, maxMs), signal);
-        }
-      }
+          return true;
+        });
 
-      if (!addByList.has(listId)) {
-        updateTaskItem(listId, { status: 'completed', detail: `已清理 ${validItems.length} 首` });
+        for (let i = 0; i < validItems.length; i += delBatchSize) {
+          if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
+          const chunk = validItems.slice(i, i + delBatchSize);
+          const fileIds = chunk.map((c) => c.fileId);
+
+          let verified;
+          let failure;
+          try {
+            verified = await kugouClient.deleteTracksVerified(listId, group.listName, fileIds, signal);
+            if (verified.remaining) {
+              failure = new Error(`歌单『${group.listName}』仍有 ${verified.remaining} 首未移出，请在整理记录中核对`);
+            }
+          } catch (err) {
+            if (err?.name === 'AbortError') throw err;
+            failure = err;
+          }
+          for (const c of chunk) {
+            const removed = verified?.removed.has(Number(c.fileId));
+            if (removed) actualRemove++;
+            runItemsLog.push({
+              runId, action: 'remove', listId, listName: group.listName, trackKey: c.track.trackKey,
+              track: removed ? c.track : { ...c.track, reasonType: c.reasonType },
+              status: removed ? 'ok' : 'failed',
+              error: removed ? '' : failure?.message || '未能确认删除结果，请重新扫描',
+            });
+          }
+          completedOps += chunk.length;
+          await saveProgress();
+          if (failure) throw failure;
+          updateTaskItem(listId, { status: 'running', detail: `已清理 ${Math.min(i + chunk.length, validItems.length)}/${validItems.length}` });
+          if (i + delBatchSize < validItems.length) {
+            await sleepAbortable(randomJitter(minMs, maxMs), signal);
+          }
+        }
+
+        if (!addByList.has(listId)) {
+          updateTaskItem(listId, { status: 'completed', detail: `已清理 ${validItems.length} 首` });
+        }
       }
-    }
+    };
+    if (!plan.audit) await removePlanned();
 
     // 3. 阶段 B：新增分类歌曲（带写后实读核对 + 二分降级 + 置顶代表曲顺序保护）
     const failedAdds = [];
@@ -363,6 +367,12 @@ export async function executeSyncPlan({
         status: failed.length > 0 ? 'error' : 'completed',
         detail: `新增 ${succeeded.length}/${group.tracks.length}${failed.length ? `（失败 ${failed.length}）` : ''}${pinMsg}`,
       });
+    }
+
+    if (plan.audit && plannedRemoveCount) {
+      if (failedAdds.length) throw new Error('复查建议未能全部写入，已保留原歌单。成功新增的歌曲可从整理记录中撤销');
+      await verifyAuditTargets(kugouClient, plan, profiles, signal);
+      await removePlanned();
     }
 
     // 4. 记录用户人工确认反馈 + 同步日志 + 更新红心总数基准

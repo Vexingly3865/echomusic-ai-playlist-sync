@@ -187,7 +187,9 @@ function buildClassificationMessages({
     '4. **年代判定规则**：年代类歌单按「原曲走红与传唱/翻红年代及各代听众熟悉度」判断，不要被重录版/精选集/Live 版的新发行年份误导；跨代流行或近年翻红的老歌可同时选多个年代。',
     '5. **版本感知规则**：同曲不同版本（如氛围版 vs 戏腔版、钢琴现场版 vs 原版、DJ/Remix 版）按该具体版本的实际编曲、节奏与氛围判断。',
     '6. **对齐用户品味**：高度参考 `similarHistory`（用户曲库里最相似的历史歌曲及其真实归属）和各歌单的代表曲目，保持与用户已有歌单高度一致的分类标准。',
-    '7. 若某首歌已有部分歌单（`existingPlaylists`），重点补齐其 `missingDimensions`。',
+    items[0]?.audit
+      ? '7. 正在复查旧歌，请结合分组说明独立判断完整的最佳归属，保留原有合理归属。每首返回完整目标歌单，包括保留项，简述理由。'
+      : '7. 若某首歌已有部分歌单（`existingPlaylists`），重点补齐其 `missingDimensions`。',
     '',
     '## 输出格式（严格 JSON，禁止输出多余解释文字）',
     '返回 JSON 对象：',
@@ -3202,6 +3204,162 @@ __exports.ClassificationOrchestrator = ClassificationOrchestrator;
 
 });
 
+__define("./sync/health.js", (__require, __exports) => {
+const { getTrackMatchKeys } = __require("./kugou/client.js");
+const { buildMatchKeySet, hasTrackMatch } = __require("./kugou/diff.js");
+const { enforcePlaylistConstraints } = __require("./classifier/rules.js");
+const { PLAYLIST_GROUPS } = __require("./constants.js");
+
+// 重复项只按同一歌单中相同的曲目标识判定。翻唱、现场版及跨维度的正常重合不合并。
+function inspectLibrary(library, store) {
+  const { liked, likedData, aiLoaded, profiles, diff, ignoredTracks } = library;
+  const ignored = buildMatchKeySet(ignoredTracks);
+  const duplicates = [];
+  const ambiguous = new Set();
+  const owners = new Map();
+  const byKey = new Map();
+  const active = new Map(profiles.filter((p) => p.enabled !== false).map((p) => [p.listId, p]));
+  for (const list of [{ ...liked, tracks: likedData.tracks }, ...aiLoaded]) {
+    const seen = new Map();
+    for (const track of list.tracks) {
+      const key = track.trackKey;
+      const aliases = getTrackMatchKeys(track);
+      if (!aliases.length) continue;
+      for (const alias of aliases) {
+        const prior = owners.get(alias);
+        if (prior && prior !== key) {
+          ambiguous.add(prior);
+          ambiguous.add(key);
+        }
+        owners.set(alias, key);
+      }
+      const count = (seen.get(key) || 0) + 1;
+      seen.set(key, count);
+      if (count > 1) {
+        ambiguous.add(key);
+        if (count === 2) duplicates.push({ track, detail: list.name + ' · 同一版本出现多次' });
+        continue;
+      }
+      if (!active.has(list.listId)) continue;
+      if (!byKey.has(key)) byKey.set(key, []);
+      byKey.get(key).push({ listId: list.listId, name: list.name, fileId: track.fileId });
+    }
+  }
+  const conflicts = [];
+  const candidates = [];
+  const visited = new Set();
+  for (const track of likedData.tracks) {
+    const key = track.trackKey;
+    const existing = byKey.get(key) || [];
+    if (!existing.length || visited.has(key)) continue;
+    visited.add(key);
+    if (existing.length > 1 && existing.some((p) => active.get(p.listId).isExclusive)) {
+      conflicts.push({ track, detail: existing.map((p) => p.name).join('、') });
+    }
+    if (ambiguous.has(key) || hasTrackMatch(track, ignored) || existing.some((p) => !p.fileId)) continue;
+    if (store?.favoritesLoaded && typeof store.isFavoriteSong === 'function' &&
+        !store.isFavoriteSong({ mixSongId: track.mixId, hash: track.hash, id: track.mixId || track.hash })) continue;
+    candidates.push({ trackKey: key, track, existing });
+  }
+  const missing = diff.toClassify.map(({ track, missingDimensions }) => ({
+    track, detail: '缺少' + missingDimensions.map((dim) => PLAYLIST_GROUPS[dim] || dim).join('、'),
+  }));
+  const unliked = diff.nonHeartRemovals.map((r) => ({ track: r.track, detail: r.listName }));
+  return { duplicates, missing, conflicts, unliked, candidates };
+}
+
+function auditSuggestions(items, results, profiles) {
+  const byId = new Map();
+  for (const result of results) byId.set(result.id, byId.has(result.id) ? null : result);
+  const changes = [];
+  let answered = 0;
+  for (const item of items) {
+    const hit = byId.get(item.trackKey);
+    if (!hit?.playlists?.length) continue;
+    // 复查可能导致移出。目标未知、名称重名、多个互斥目标、维度不完整时均保留原状。
+    const resolved = hit.playlists.map((name) => profiles.filter((p) => p.name === name || p.listId === name));
+    if (resolved.some((matches) => matches.length !== 1)) continue;
+    const targets = [...new Set(resolved.map(([p]) => p.listId))];
+    const checked = enforcePlaylistConstraints(targets, profiles);
+    if (!checked.valid || targets.length !== checked.listIds.length) continue;
+    answered++;
+    const existing = new Set(item.existing.map((p) => p.listId));
+    const add = profiles.filter((p) => targets.includes(p.listId) && !existing.has(p.listId));
+    const remove = item.existing.filter((p) => !targets.includes(p.listId));
+    if (!add.length && !remove.length) continue;
+    changes.push({
+      ...item, targets, add: add.map(({ listId, name }) => ({ listId, name })), remove,
+      reason: hit.reason || '模型建议调整分类',
+    });
+  }
+  return { answered, changes };
+}
+
+function membership(rows) {
+  return JSON.stringify(rows.map((p) => [p.listId, p.fileId]).sort());
+}
+
+function buildAuditPlan(library, candidates, changes) {
+  const live = new Map(candidates.map((p) => [p.trackKey, p]));
+  const additions = new Map();
+  const removals = [];
+  for (const change of changes) {
+    const item = live.get(change.trackKey);
+    if (!item || membership(item.existing) !== membership(change.existing) || item.track.fileId !== change.track.fileId) {
+      throw new Error('歌曲归属或红心状态已变化，请重新体检');
+    }
+    for (const target of change.add) {
+      if (!additions.has(target.listId)) additions.set(target.listId, {
+        listId: target.listId, listName: target.name, tracks: [],
+      });
+      additions.get(target.listId).tracks.push(item.track);
+    }
+    for (const target of change.remove) {
+      removals.push({
+        listId: target.listId, listName: target.name, fileId: target.fileId, track: item.track,
+        selected: true, reasonType: 'audit', requiredLists: change.targets,
+      });
+    }
+  }
+  if (removals.length && library.diff.circuitBreaker.tripped) throw new Error(library.diff.circuitBreaker.reason);
+  return {
+    audit: true, userId: library.userId, likedCountBefore: library.likedData.tracks.length,
+    additions: [...additions.values()], removals,
+  };
+}
+
+// 所有新归属确认写入且红心仍在之后，才允许移出旧归属。
+async function verifyAuditTargets(client, plan, profiles, signal) {
+  if (!plan.removals.length) return;
+  const userId = await client.getCurrentUserId(signal);
+  if (String(userId) !== String(plan.userId)) throw new Error('账号已切换，已停止移出');
+  const catalog = await client.getAllUserPlaylists(signal);
+  const { liked, aiPlaylists } = client.classifyOwnedPlaylists(catalog, userId, plan.prefix);
+  const current = new Map(aiPlaylists.map((p) => [p.listId, p]));
+  if (profiles.some((p) => current.get(p.listId)?.name !== p.name)) throw new Error('歌单已变化，已停止移出');
+  const ids = new Set(plan.removals.flatMap((r) => r.requiredLists));
+  const keys = new Map();
+  for (const id of ids) {
+    const list = current.get(id);
+    const snap = await client.readPlaylistTracks(id, list.name, signal);
+    keys.set(id, new Set(snap.tracks.map((t) => t.trackKey)));
+  }
+  const hearts = await client.readPlaylistTracks(liked.listId, liked.name, signal);
+  const likedKeys = new Set(hearts.tracks.map((t) => t.trackKey));
+  for (const row of plan.removals) {
+    if (!likedKeys.has(row.track.trackKey) || !row.requiredLists.every((id) => keys.get(id).has(row.track.trackKey))) {
+      throw new Error('新归属或红心未能确认，已保留原歌单中的歌曲');
+    }
+  }
+}
+
+__exports.inspectLibrary = inspectLibrary;
+__exports.auditSuggestions = auditSuggestions;
+__exports.buildAuditPlan = buildAuditPlan;
+__exports.verifyAuditTargets = verifyAuditTargets;
+
+});
+
 __define("./kugou/order.js", (__require, __exports) => {
 const { getTrackMatchKeys } = __require("./kugou/client.js");
 
@@ -3294,6 +3452,7 @@ __exports.buildPinRestoreOrder = buildPinRestoreOrder;
 __define("./sync/runner.js", (__require, __exports) => {
 const { randomJitter, sleepAbortable } = __require("./kugou/client.js");
 const { buildMatchKeySet, checkCircuitBreaker, hasTrackMatch } = __require("./kugou/diff.js");
+const { verifyAuditTargets } = __require("./sync/health.js");
 const { buildPinRestoreOrder, verifyRelativeOrderPreserved } = __require("./kugou/order.js");
 
 function makeRunId() {
@@ -3446,7 +3605,7 @@ async function executeSyncPlan({
 
   const signal = taskHandle.signal;
   const runItemsLog = [];
-  const context = { userId: plan.userId, retryOf: plan.retryOf };
+  const context = { userId: plan.userId, retryOf: plan.retryOf, audit: plan.audit };
   const retryIds = new Map((plan.retryItems || []).map((row) => [
     [row.action, row.listId, row.trackKey].join(':'), row.id,
   ]));
@@ -3544,64 +3703,67 @@ async function executeSyncPlan({
     const minMs = Number(settings.throttleMinMs ?? 300);
     const maxMs = Number(settings.throttleMaxMs ?? 600);
 
-    for (const [listId, group] of delByList) {
-      if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
-      updateTaskItem(listId, { status: 'running', detail: `正在清理 ${group.items.length} 首...` });
-
-      // 二次复核：仅删除仍在该歌单且确实应删的条目
-      const livePl = await kugouClient.readPlaylistTracks(listId, group.listName, signal);
-      const liveByFileId = new Map(livePl.tracks.map((t) => [String(t.fileId), t]));
-
-      const validItems = group.items.filter((it) => {
-        const liveTrack = liveByFileId.get(String(it.fileId));
-        if (!liveTrack || liveTrack.trackKey !== it.track.trackKey) return false;
-        if (it.reasonType === 'exclusive_conflict' && !hasTrackMatch(liveTrack, exclusiveSet)) return false;
-        if (it.reasonType === 'unliked' && hasTrackMatch(liveTrack, likedKeySet)) {
-          // 用户在预览后又补点了红心 -> 跳过删除！
-          return false;
-        }
-        return true;
-      });
-
-      for (let i = 0; i < validItems.length; i += delBatchSize) {
+    const removePlanned = async () => {
+      for (const [listId, group] of delByList) {
         if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
-        const chunk = validItems.slice(i, i + delBatchSize);
-        const fileIds = chunk.map((c) => c.fileId);
+        updateTaskItem(listId, { status: 'running', detail: `正在清理 ${group.items.length} 首...` });
 
-        let verified;
-        let failure;
-        try {
-          verified = await kugouClient.deleteTracksVerified(listId, group.listName, fileIds, signal);
-          if (verified.remaining) {
-            failure = new Error(`歌单『${group.listName}』仍有 ${verified.remaining} 首未移出，请在整理记录中核对`);
+        // 二次复核：仅删除仍在该歌单且确实应删的条目
+        const livePl = await kugouClient.readPlaylistTracks(listId, group.listName, signal);
+        const liveByFileId = new Map(livePl.tracks.map((t) => [String(t.fileId), t]));
+
+        const validItems = group.items.filter((it) => {
+          const liveTrack = liveByFileId.get(String(it.fileId));
+          if (!liveTrack || liveTrack.trackKey !== it.track.trackKey) return false;
+          if (it.reasonType === 'exclusive_conflict' && !hasTrackMatch(liveTrack, exclusiveSet)) return false;
+          if (it.reasonType === 'unliked' && hasTrackMatch(liveTrack, likedKeySet)) {
+            // 用户在预览后又补点了红心 -> 跳过删除！
+            return false;
           }
-        } catch (err) {
-          if (err?.name === 'AbortError') throw err;
-          failure = err;
-        }
-        for (const c of chunk) {
-          const removed = verified?.removed.has(Number(c.fileId));
-          if (removed) actualRemove++;
-          runItemsLog.push({
-            runId, action: 'remove', listId, listName: group.listName, trackKey: c.track.trackKey,
-            track: removed ? c.track : { ...c.track, reasonType: c.reasonType },
-            status: removed ? 'ok' : 'failed',
-            error: removed ? '' : failure?.message || '未能确认删除结果，请重新扫描',
-          });
-        }
-        completedOps += chunk.length;
-        await saveProgress();
-        if (failure) throw failure;
-        updateTaskItem(listId, { status: 'running', detail: `已清理 ${Math.min(i + chunk.length, validItems.length)}/${validItems.length}` });
-        if (i + delBatchSize < validItems.length) {
-          await sleepAbortable(randomJitter(minMs, maxMs), signal);
-        }
-      }
+          return true;
+        });
 
-      if (!addByList.has(listId)) {
-        updateTaskItem(listId, { status: 'completed', detail: `已清理 ${validItems.length} 首` });
+        for (let i = 0; i < validItems.length; i += delBatchSize) {
+          if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
+          const chunk = validItems.slice(i, i + delBatchSize);
+          const fileIds = chunk.map((c) => c.fileId);
+
+          let verified;
+          let failure;
+          try {
+            verified = await kugouClient.deleteTracksVerified(listId, group.listName, fileIds, signal);
+            if (verified.remaining) {
+              failure = new Error(`歌单『${group.listName}』仍有 ${verified.remaining} 首未移出，请在整理记录中核对`);
+            }
+          } catch (err) {
+            if (err?.name === 'AbortError') throw err;
+            failure = err;
+          }
+          for (const c of chunk) {
+            const removed = verified?.removed.has(Number(c.fileId));
+            if (removed) actualRemove++;
+            runItemsLog.push({
+              runId, action: 'remove', listId, listName: group.listName, trackKey: c.track.trackKey,
+              track: removed ? c.track : { ...c.track, reasonType: c.reasonType },
+              status: removed ? 'ok' : 'failed',
+              error: removed ? '' : failure?.message || '未能确认删除结果，请重新扫描',
+            });
+          }
+          completedOps += chunk.length;
+          await saveProgress();
+          if (failure) throw failure;
+          updateTaskItem(listId, { status: 'running', detail: `已清理 ${Math.min(i + chunk.length, validItems.length)}/${validItems.length}` });
+          if (i + delBatchSize < validItems.length) {
+            await sleepAbortable(randomJitter(minMs, maxMs), signal);
+          }
+        }
+
+        if (!addByList.has(listId)) {
+          updateTaskItem(listId, { status: 'completed', detail: `已清理 ${validItems.length} 首` });
+        }
       }
-    }
+    };
+    if (!plan.audit) await removePlanned();
 
     // 3. 阶段 B：新增分类歌曲（带写后实读核对 + 二分降级 + 置顶代表曲顺序保护）
     const failedAdds = [];
@@ -3657,6 +3819,12 @@ async function executeSyncPlan({
         status: failed.length > 0 ? 'error' : 'completed',
         detail: `新增 ${succeeded.length}/${group.tracks.length}${failed.length ? `（失败 ${failed.length}）` : ''}${pinMsg}`,
       });
+    }
+
+    if (plan.audit && plannedRemoveCount) {
+      if (failedAdds.length) throw new Error('复查建议未能全部写入，已保留原歌单。成功新增的歌曲可从整理记录中撤销');
+      await verifyAuditTargets(kugouClient, plan, profiles, signal);
+      await removePlanned();
     }
 
     // 4. 记录用户人工确认反馈 + 同步日志 + 更新红心总数基准
@@ -4366,6 +4534,7 @@ const { buildTrainingDataset, LocalPlaylistModel } = __require("./classifier/loc
 const { ClassificationOrchestrator } = __require("./classifier/index.js");
 const { LlmClient } = __require("./classifier/llmClient.js");
 const { executeSyncPlan, rollbackSyncRun } = __require("./sync/runner.js");
+const { auditSuggestions, buildAuditPlan, inspectLibrary } = __require("./sync/health.js");
 const { buildRetryPlan } = __require("./sync/retry.js");
 const { ConfigSync } = __require("./sync/config.js");
 
@@ -4868,6 +5037,106 @@ class AiPlaylistSyncService {
     }
   }
 
+  // ---------- 歌单体检 ----------
+  async checkHealth(report = () => {}, signal = null) {
+    return this.withSyncLock(async () => {
+      this.health = null;
+      this.lastSnapshot = null;
+      const settings = await this.db.getSettings(true);
+      this.kugou.updateSettings(settings);
+      const library = await this.readLibrary(settings, { full: true, report, signal });
+      const { candidates, ...issues } = inspectLibrary(library, this.ctx.stores?.playlist);
+      const { profiles, userId, diff } = library;
+      this.health = {
+        profiles, userId, candidates, changes: [], groups: JSON.stringify(settings.playlistGroups),
+        rules: JSON.stringify(settings.playlistRules),
+      };
+      const scopes = profiles.map((p) => ({
+        listId: p.listId, name: p.name, count: candidates.filter((c) => c.existing.some((l) => l.listId === p.listId)).length,
+      }));
+      return { issues, scopes, total: candidates.length, liked: diff.likedCount, warning: diff.circuitBreaker.reason };
+    });
+  }
+
+  async auditSettings() {
+    const health = this.health;
+    if (!health) throw new Error('请先重新体检');
+    const settings = await this.db.getSettings(true);
+    if (health.groups !== JSON.stringify(settings.playlistGroups) || health.rules !== JSON.stringify(settings.playlistRules)) {
+      throw new Error('歌单分组或说明已变化，请重新体检');
+    }
+    return settings;
+  }
+
+  async auditSongs(listId = '', { onProgress, signal } = {}) {
+    return this.withSyncLock(async () => {
+      const settings = await this.auditSettings();
+      const health = this.health;
+      health.changes = [];
+      const chosen = health.candidates.filter((c) => !listId || c.existing.some((p) => p.listId === listId));
+      if (!chosen.length) throw new Error('没有符合条件的旧歌');
+      const llmProfile = await this.getActiveLlmProfile(settings);
+      if (!llmProfile?.model || !llmProfile.baseUrl || (!llmProfile.apiKey && llmProfile.baseUrl === DEFAULT_LLM_PROFILE.baseUrl)) {
+        throw new Error('请先在设置中配置可用的大模型');
+      }
+      if (String(await this.kugou.getCurrentUserId(signal)) !== String(health.userId)) throw new Error('账号已切换，请重新体检');
+      await this.completeDescriptions(settings, health.profiles, llmProfile, null, signal);
+      health.rules = JSON.stringify(settings.playlistRules);
+      const albums = await this.db.getAlbumCacheMap();
+      const limit = Math.max(1, Math.floor(Number(settings.llmBatchSize)) || 18);
+      let answered = 0;
+      let stopped = false;
+      for (let i = 0; i < chosen.length; i += limit) {
+        onProgress?.(i, chosen.length);
+        const batch = chosen.slice(i, i + limit);
+        const items = batch.map((item) => ({
+          audit: true, track: item.track, trackKey: item.trackKey, feature: extractTrackFeature(item.track, albums),
+          existingPlaylists: item.existing,
+        }));
+        try {
+          if (signal?.aborted) throw new DOMException('已停止复查', 'AbortError');
+          const { results } = await this.llmClient.classifyBatch(llmProfile, items, health.profiles, signal);
+          const result = auditSuggestions(batch, results, health.profiles);
+          answered += result.answered;
+          health.changes.push(...result.changes);
+        } catch (err) {
+          if (err?.name !== 'AbortError' && !i) throw err;
+          stopped = true;
+          break;
+        }
+      }
+      return {
+        answered, total: chosen.length, stopped,
+        changes: health.changes.map((p) => ({
+          key: p.trackKey, title: p.track.name, from: p.existing.map((x) => x.name),
+          add: p.add.map((x) => x.name), remove: p.remove.map((x) => x.name), reason: p.reason,
+        })),
+      };
+    });
+  }
+
+  async applyAudit(keys) {
+    return this.withSyncLock(async () => {
+      const settings = await this.auditSettings();
+      const health = this.health;
+      const selected = new Set(keys);
+      const changes = health.changes.filter((c) => selected.has(c.trackKey));
+      if (!changes.length || changes.length !== selected.size) throw new Error('请重新核对复查建议');
+      const live = await this.readLibrary(settings, { full: true, expectedUser: health.userId });
+      const identity = (profiles) => JSON.stringify(profiles.map((p) => [p.listId, p.globalId, p.name, p.dimensionGroup]).sort());
+      if (identity(live.profiles) !== identity(health.profiles)) throw new Error('歌单信息已变化，请重新体检');
+      const { candidates } = inspectLibrary(live, this.ctx.stores?.playlist);
+      const plan = buildAuditPlan(live, candidates, changes);
+      plan.prefix = settings.prefix;
+      await this.auditSettings();
+      this.health = null;
+      this.lastSnapshot = null;
+      return executeSyncPlan({
+        ctx: this.ctx, db: this.db, kugouClient: this.kugou, plan, profiles: live.profiles, settings,
+      });
+    });
+  }
+
   // ---------- 整理记录 ----------
   async rollbackRun(runId, trackKey = null) {
     return this.withSyncLock(async () => {
@@ -4909,6 +5178,175 @@ class AiPlaylistSyncService {
 }
 
 __exports.AiPlaylistSyncService = AiPlaylistSyncService;
+
+});
+
+__define("./ui/HealthPanel.js", (__require, __exports) => {
+const ISSUES = [
+  ['duplicates', '同单重复'], ['missing', '遗漏分类'], ['conflicts', '独占冲突'], ['unliked', '已取消红心'],
+];
+
+function createHealthPanel(ctx, service, { busy, statusText, resetHome, finish, refreshHistory }) {
+  const { ref, computed, h } = ctx.vue;
+  const report = ref(null);
+  const issue = ref('missing');
+  const scope = ref('');
+  const result = ref(null);
+  const picks = ref(new Set());
+  const checking = ref(false);
+  const confirming = ref(false);
+  const page = ref(0);
+  const auditPage = ref(0);
+  let controller;
+  const selected = computed(() => (result.value?.changes || []).filter((row) => picks.value.has(row.key)));
+  const reset = () => {
+    report.value = null;
+    result.value = null;
+    confirming.value = false;
+    picks.value.clear();
+    page.value = 0;
+    scope.value = '';
+    auditPage.value = 0;
+  };
+  const run = async (action) => {
+    if (busy.value) return;
+    busy.value = true;
+    checking.value = true;
+    controller = new AbortController();
+    try {
+      await action(controller.signal);
+    } catch (err) {
+      if (err?.name === 'AbortError') ctx.toast.info('已停止检查');
+      else ctx.toast.danger(err?.message || '检查失败，请稍后重试');
+    } finally {
+      busy.value = false;
+      checking.value = false;
+      statusText.value = '';
+      controller = null;
+    }
+  };
+  const start = () => run(async (signal) => {
+    resetHome();
+    reset();
+    report.value = await service.checkHealth((msg) => { statusText.value = msg; }, signal);
+    issue.value = ISSUES.find(([id]) => report.value.issues[id].length)?.[0] || 'missing';
+  });
+  const audit = () => run(async (signal) => {
+    result.value = null;
+    confirming.value = false;
+    auditPage.value = 0;
+    picks.value.clear();
+    statusText.value = '正在准备 AI 复查…';
+    result.value = await service.auditSongs(scope.value, {
+      signal, onProgress: (n, total) => { statusText.value = `AI 复查已处理 ${n} / ${total} 首`; },
+    });
+  });
+  const apply = async () => {
+    if (busy.value || !selected.value.length) return;
+    if (!confirming.value) { confirming.value = true; return; }
+    busy.value = true;
+    statusText.value = '正在核对最新歌单并应用建议…';
+    try {
+      const res = await service.applyAudit([...picks.value]);
+      finish(res, report.value.liked, []);
+      reset();
+    } catch (err) {
+      ctx.toast.danger(err?.message || '未能应用建议，请核对整理记录');
+      if (!service.health) reset();
+    } finally {
+      confirming.value = false;
+      await refreshHistory();
+      busy.value = false;
+      statusText.value = '';
+    }
+  };
+  const button = (label, onClick, disabled = false, primary = false) => h('button', {
+    type: 'button', class: ['aips-btn aips-btn-sm', primary ? 'aips-btn-primary' : ''], disabled: busy.value || disabled, onClick,
+  }, label);
+  const pager = (rows, index, renderRow) => {
+    const pages = Math.ceil(rows.length / 10);
+    return [
+      ...rows.slice(index.value * 10, index.value * 10 + 10).map(renderRow),
+      pages > 1 ? h('div', { class: 'aips-row-gap aips-change-pages' }, [
+        button('上一页', () => index.value--, index.value === 0),
+        h('span', { class: 'aips-muted' }, `${index.value + 1} / ${pages}`),
+        button('下一页', () => index.value++, index.value + 1 >= pages),
+      ]) : null,
+    ];
+  };
+  const renderResults = () => {
+    const { answered, changes, total, stopped } = result.value;
+    const count = selected.value.length;
+    const sum = (key) => selected.value.reduce((n, row) => n + row[key].length, 0);
+    return h('div', { class: 'aips-audit-list' }, [
+      h('strong', null, `${stopped ? '复查中断 · ' : ''}有效结果 ${answered} / ${total} 首 · 建议调整 ${changes.length} 首`),
+      answered < total ? h('div', { class: 'aips-muted' }, '其余歌曲没有完整结果，保留原归属。') : null,
+      ...pager(changes, auditPage, (row) => h('label', { class: 'aips-health-row aips-pick', key: row.key }, [
+        h('input', {
+          type: 'checkbox', checked: picks.value.has(row.key), disabled: busy.value,
+          onChange: (e) => {
+            confirming.value = false;
+            if (e.target.checked) picks.value.add(row.key);
+            else picks.value.delete(row.key);
+          },
+        }),
+        h('div', { class: 'aips-audit-info' }, [
+          h('strong', null, row.title),
+          h('span', { class: 'aips-muted' }, '当前　' + row.from.join('、')),
+          row.add.length ? h('span', { class: 'aips-text-primary' }, '新增　' + row.add.join('、')) : null,
+          row.remove.length ? h('span', { class: 'aips-text-danger' }, '移出　' + row.remove.join('、')) : null,
+          h('span', { class: 'aips-muted' }, row.reason),
+        ]),
+      ])),
+      changes.length ? h('div', { class: 'aips-row-gap' }, [
+        h('span', null, `已选 ${count} 首 · 新增 ${sum('add')} 条 · 移出 ${sum('remove')} 条`),
+        button(confirming.value ? '确认写入歌单' : '应用所选建议', apply, !count, true),
+        confirming.value ? button('取消', () => { confirming.value = false; }) : null,
+      ]) : null,
+    ]);
+  };
+  const render = () => {
+    if (!report.value) return null;
+    const { issues, liked, scopes, total, warning } = report.value;
+    const rows = issues[issue.value];
+    const n = scopes.find((s) => s.listId === scope.value)?.count ?? total;
+    return h('section', { class: 'aips-card aips-health' }, [
+      h('div', { class: 'aips-card-header' }, [
+        h('h3', { class: 'aips-title' }, `歌单体检 · 红心 ${liked} 首 · AI 歌单 ${scopes.length} 张`),
+        button('关闭体检', reset),
+      ]),
+      h('div', { class: 'aips-target-tabs', 'aria-label': '检查结果' },
+        ISSUES.map(([id, name]) => h('button', {
+          type: 'button', class: 'aips-target-tab', 'aria-pressed': issue.value === id,
+          onClick: () => { issue.value = id; page.value = 0; },
+        }, [h('span', null, name), h('span', { class: 'aips-tab-count' }, String(issues[id].length))]))),
+      h('div', { class: 'aips-health-rows' }, rows.length ? pager(rows, page, (row) =>
+        h('div', { class: 'aips-health-row' }, [
+          h('strong', null, row.track.name), h('span', { class: 'aips-muted' }, row.detail),
+        ])) : '没有发现这类问题。'),
+      h('div', { class: 'aips-muted aips-text-xs' }, '体检不修改歌单。遗漏分类、非红心及普通歌单中的独占冲突可用「一键整理歌单」处理，重复项请在原歌单核对。'),
+      warning ? h('div', { class: 'aips-text-danger' }, warning) : null,
+      h('div', { class: 'aips-audit-controls' }, [
+        h('strong', null, 'AI 复查已有分类'),
+        h('div', { class: 'aips-row-gap' }, [
+          h('select', {
+            class: 'aips-input aips-input-sm', disabled: busy.value, value: scope.value, 'aria-label': '复查范围',
+            onChange: (e) => { scope.value = e.target.value; result.value = null; picks.value.clear(); },
+          }, [
+            h('option', { value: '' }, '全部已分类歌曲'),
+            ...scopes.map((s) => h('option', { value: s.listId }, s.name + ' · ' + s.count + ' 首')),
+          ]),
+          button(`AI 复查 ${n} 首`, audit, !n, true),
+        ]),
+        h('span', { class: 'aips-muted aips-text-xs' }, '点击后会向所选模型发送曲目信息和歌单资料，可能消耗额度。每首会复查所有归属，只应用你勾选并确认的建议。'),
+      ]),
+      result.value ? renderResults() : null,
+    ]);
+  };
+  return { start, reset, render, checking, stop: () => controller?.abort() };
+}
+
+__exports.createHealthPanel = createHealthPanel;
 
 });
 
@@ -5111,6 +5549,7 @@ __exports.createRunDetails = createRunDetails;
 
 __define("./ui/MainPage.js", (__require, __exports) => {
 const { DIMENSION_LABELS } = __require("./constants.js");
+const { createHealthPanel } = __require("./ui/HealthPanel.js");
 const { createRunDetails, groupByTrack } = __require("./ui/RunDetails.js");
 
 const RUN_STATUS = {
@@ -5264,6 +5703,7 @@ function createMainPage(ctx, service, { openSettings }) {
       const handleScanPreview = async (full = false) => {
         if (busy.value) return;
         busy.value = true;
+        health.reset();
         reviewOnly.value = false;
         targetTab.value = '';
         songQuery.value = '';
@@ -5389,6 +5829,44 @@ function createMainPage(ctx, service, { openSettings }) {
         return { removals, addEntries, ignores };
       });
 
+      const finish = (res, likedCount, warnings) => {
+        const songs = groupByTrack(res.items);
+        const updatedPlaylists = new Set(
+          res.items.filter((i) => i.status === 'ok' && (i.action === 'add' || i.action === 'remove'))
+            .map((i) => String(i.listId))
+        );
+        // 只统计成功的实际变动。同一首歌写入多张歌单时，分别展示歌曲数与操作数。
+        const added = songs.filter((s) => s.added.length).length;
+        const removed = songs.filter((s) => s.removed.length).length;
+        const ignored = songs.filter((s) => s.ignored).length;
+        const failed = res.failedAdds.length;
+        previewOpen.value = false;
+        organizeReport.value = {
+          runId: res.runId,
+          status: failed ? 'partial' : 'completed',
+          likedCount,
+          playlistCount: updatedPlaylists.size,
+          added, removed, ignored, failed,
+          actualAdd: res.actualAdd,
+          actualRemove: res.actualRemove,
+          songs,
+          expanded: false,
+          warnings,
+        };
+        if (failed) ctx.toast.warning(`${failed} 条新增失败，请查看明细`);
+        else ctx.toast.success('整理完成');
+      };
+
+      const health = createHealthPanel(ctx, service, {
+        busy, statusText, refreshHistory, finish,
+        resetHome: () => {
+          previewOpen.value = false;
+          organizeReport.value = null;
+          snapshot.value = null;
+          picked.value.clear();
+        },
+      });
+
       const handleConfirmPreviewExecute = async () => {
         if (!snapshot.value || busy.value) return;
         busy.value = true;
@@ -5396,31 +5874,7 @@ function createMainPage(ctx, service, { openSettings }) {
         try {
           const snap = snapshot.value;
           const res = await service.runConfirmedSync();
-          const songs = groupByTrack(res.items);
-          const updatedPlaylists = new Set(
-            res.items.filter((i) => i.status === 'ok' && (i.action === 'add' || i.action === 'remove'))
-              .map((i) => String(i.listId))
-          );
-          // 只统计成功的实际变动。同一首歌写入多张歌单时，分别展示歌曲数与操作数。
-          const added = songs.filter((s) => s.added.length).length;
-          const removed = songs.filter((s) => s.removed.length).length;
-          const ignored = songs.filter((s) => s.ignored).length;
-          const failed = res.failedAdds.length;
-          previewOpen.value = false;
-          organizeReport.value = {
-            runId: res.runId,
-            status: failed ? 'partial' : 'completed',
-            likedCount: snap.liked.tracks.length,
-            playlistCount: updatedPlaylists.size,
-            added, removed, ignored, failed,
-            actualAdd: res.actualAdd,
-            actualRemove: res.actualRemove,
-            songs,
-            expanded: false,
-            warnings: snap.warnings || [],
-          };
-          if (failed) ctx.toast.warning(`${failed} 条新增失败，请查看明细`);
-          else ctx.toast.success('整理完成');
+          finish(res, snap.liked.tracks.length, snap.warnings || []);
         } catch (err) {
           ctx.toast.danger(`同步失败：${err?.message || String(err)}`);
         } finally {
@@ -5453,6 +5907,7 @@ function createMainPage(ctx, service, { openSettings }) {
         } finally {
           // 部分完成也会改变可撤销的范围，丢弃旧预览并从数据库刷新状态。
           if (organizeReport.value?.runId === runId) organizeReport.value = null;
+          health.reset();
           snapshot.value = null;
           previewOpen.value = false;
           await refreshHistory();
@@ -5485,13 +5940,17 @@ function createMainPage(ctx, service, { openSettings }) {
                   disabled: busy.value,
                   onClick: () => handleScanPreview(false),
                 },
-                busy.value && !previewOpen.value ? '正在扫描与分类...' : '一键整理歌单'
+                busy.value && !health.checking.value && !previewOpen.value ? '处理中…' : '一键整理歌单'
               ),
               h('button', {
                 class: 'aips-btn aips-btn-hero-sub', disabled: busy.value,
                 title: '重新读取全部歌单，为待分类曲目重新生成推荐',
                 onClick: () => handleScanPreview(true),
               }, '完整扫描'),
+              h('button', {
+                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value && !health.checking.value,
+                onClick: health.checking.value ? health.stop : health.start,
+              }, health.checking.value ? '停止检查' : '歌单体检'),
             ]),
             !busy.value && (previewOpen.value || rep?.status === 'noop') &&
               (snapshot.value?.cachedPlaylistCount || snapshot.value?.cachedPredictionCount)
@@ -5509,6 +5968,7 @@ function createMainPage(ctx, service, { openSettings }) {
                 : null,
           ]),
 
+          health.render(),
           rep ? renderOrganizeReport(rep) : null,
 
           // 按需展开的简洁预览确认区
@@ -5856,6 +6316,7 @@ function createMainPage(ctx, service, { openSettings }) {
             ]),
             h('td', null, String(run.likedCountAfter || run.likedCountBefore)),
             h('td', null, [
+              run.summary?.audit ? h('span', { class: 'aips-muted aips-text-xs' }, 'AI 复查 · ') : null,
               run.summary?.retryOf ? h('span', { class: 'aips-muted aips-text-xs' }, '重试 · ') : null,
               `移出 ${run.actualRemove} / 新增 ${run.actualAdd}`,
               run.failed ? h('div', { class: 'aips-text-danger aips-text-xs' }, `失败 ${run.failed} 条`) : null,
