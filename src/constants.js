@@ -79,13 +79,23 @@ export const DIMENSION_LABELS = {
   other: '其他自定义维度',
 };
 
+export const VERSION_LABELS = {
+  live: '现场版', piano: '钢琴版', ambient: '氛围版', opera: '戏腔版', remix: '混音版',
+  rerecord: '重录版', remaster: '重制版', collection: '精选集', vinyl: '黑胶',
+  alternate: '其他版本', instrumental: '纯音乐 / 伴奏', cover: '翻唱版',
+};
+
 export const VERSION_PATTERNS = [
   { tag: 'live', re: /\b(?:live|concert|unplugged|现场|演唱会|音乐会|首唱)\b|现场版|演唱会版|live版/i },
   { tag: 'piano', re: /钢琴(?:现场|独奏|弹唱|伴奏)?版|piano\s*(?:ver|version|arr|live)|纯钢琴/i },
   { tag: 'ambient', re: /氛围版|ambient|chill|lofi|lo-fi|轻音乐|助眠/i },
   { tag: 'opera', re: /戏腔版|戏腔|京剧|昆曲/i },
   { tag: 'remix', re: /\b(?:remix|dj|club|mix|edit|mashup|电音版|混音)\b/i },
-  { tag: 'rerecord', re: /重录|重錄|重制|重製|重唱|新版|经典版|苏打绿版|taylor.?s\s*version|remaster(?:ed)?|精选|精選|黑胶|202\d版|·202\d/i },
+  { tag: 'rerecord', re: /重录|重錄|重唱|苏打绿版|taylor.?s\s*version|re[- ]?record(?:ed|ing)?\b/i },
+  { tag: 'remaster', re: /重制|重製|remaster(?:ed)?/i },
+  { tag: 'collection', re: /精选|精選|合辑|合輯/i },
+  { tag: 'vinyl', re: /黑胶|黑膠|\bvinyl\b/i },
+  { tag: 'alternate', re: /新版|经典版|經典版|202\d版|·202\d/i },
   { tag: 'instrumental', re: /纯音乐|純音樂|伴奏|instrumental|orchestral|管弦乐/i },
   { tag: 'cover', re: /翻唱|翻自|cover\b/i },
 ];

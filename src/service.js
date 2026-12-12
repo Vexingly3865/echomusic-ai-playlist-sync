@@ -8,6 +8,7 @@ import { extractTrackFeature } from './classifier/features.js';
 import { buildTrainingDataset, LocalPlaylistModel } from './classifier/localModel.js';
 import { ClassificationOrchestrator } from './classifier/index.js';
 import { LlmClient } from './classifier/llmClient.js';
+import { prepareMoves, previewRemovals } from './sync/preview.js';
 import { executeSyncPlan, rollbackSyncRun } from './sync/runner.js';
 import { auditSuggestions, buildAuditPlan, inspectLibrary } from './sync/health.js';
 import { buildRetryPlan } from './sync/retry.js';
@@ -296,6 +297,7 @@ export class AiPlaylistSyncService {
       return a.confidence - b.confidence;
     });
 
+    if (profiles.some((p) => p.isExclusive)) prepareMoves(classifyResult.predictions, aiLoaded);
     this.lastSnapshot = {
       scannedAt: Date.now(),
       full,
@@ -493,7 +495,8 @@ export class AiPlaylistSyncService {
     const plan = {
       userId: snap.userId,
       likedCountBefore: snap.liked.tracks.length,
-      removals: snap.diff.circuitBreaker.tripped ? [] : snap.diff.allRemovals,
+      prefix: settings.prefix,
+      removals: snap.diff.circuitBreaker.tripped ? [] : previewRemovals(snap, true),
       additions: [...addMap.values()],
       feedbackEntries,
       ignoreEntries,

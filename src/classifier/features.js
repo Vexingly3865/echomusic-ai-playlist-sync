@@ -104,7 +104,7 @@ export function extractTrackFeature(track, albumCacheMap = new Map(), cachedFeat
   const versionTags = detectVersionTags(track.name, track.albumName);
   const publishYear = extractPublishYear(track.publishDate);
   const isRerecordSuspect =
-    versionTags.includes('rerecord') ||
+    versionTags.some((tag) => ['rerecord', 'remaster', 'collection', 'vinyl', 'alternate'].includes(tag)) ||
     (versionTags.includes('live') && publishYear >= 2015) ||
     /精选|精選|经典|經典|合辑|合輯|演唱会|演唱會/.test(track.albumName || '');
   const isVersionSensitive = versionTags.some((t) =>

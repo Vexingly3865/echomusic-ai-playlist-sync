@@ -1,4 +1,5 @@
-import { DIMENSION_LABELS } from '../constants.js';
+import { applyManualSelection, previewRemovals } from '../sync/preview.js';
+import { DIMENSION_LABELS, VERSION_LABELS } from '../constants.js';
 import { usageLabel } from '../classifier/batches.js';
 import { createVirtualList } from './VirtualList.js';
 import { createHealthPanel } from './HealthPanel.js';
@@ -223,13 +224,8 @@ export function createMainPage(ctx, service, { openSettings }) {
           }
           cur.add(id);
         }
-        item.selectedListIds = [...cur];
+        applyManualSelection(item, [...cur], snapshot.value.profiles);
         picked.value.delete(item.trackKey);
-        item.manuallyEdited = true;
-        item.source = 'manual';
-        item.reasons = ['确认整理后会记住本次选择'];
-        item.skipped = false;
-        item.ignorePermanent = false;
       };
 
       const handleRejudge = async (items) => {
@@ -279,11 +275,12 @@ export function createMainPage(ctx, service, { openSettings }) {
         }
       };
 
+      const removals = computed(() => snapshot.value ? previewRemovals(snapshot.value) : []);
       const pendingActionCounts = computed(() => {
         if (!snapshot.value) return { removals: 0, addEntries: 0, ignores: 0 };
-        const removals = snapshot.value.diff.circuitBreaker.tripped
+        const removeCount = snapshot.value.diff.circuitBreaker.tripped
           ? 0
-          : snapshot.value.diff.allRemovals.filter((r) => r.selected).length;
+          : removals.value.filter((r) => r.selected).length;
         let addEntries = 0;
         let ignores = 0;
         for (const p of snapshot.value.predictions) {
@@ -295,7 +292,7 @@ export function createMainPage(ctx, service, { openSettings }) {
           const existingIds = new Set(p.existingPlaylists.map((e) => String(e.listId)));
           addEntries += p.selectedListIds.filter((id) => !existingIds.has(String(id))).length;
         }
-        return { removals, addEntries, ignores };
+        return { removals: removeCount, addEntries, ignores };
       });
 
       const finish = (res, likedCount, warnings) => {
@@ -619,7 +616,7 @@ export function createMainPage(ctx, service, { openSettings }) {
                   disabled: busy.value,
                   onClick: () => (previewSubTab.value = 'cleanup'),
                 },
-                `待清理 (${snap.diff.allRemovals.length})`
+                `待清理 (${removals.value.length})`
               ),
             ]),
             h('div', { class: 'aips-row-gap' }, [
@@ -682,7 +679,7 @@ export function createMainPage(ctx, service, { openSettings }) {
                             item.localUnhearted
                               ? h('span', { class: 'aips-badge aips-badge-danger' }, '本地已取消红心（云端残留）')
                               : h('span', { class: 'aips-badge' }, sourceBadgeLabel(item.source)),
-                            ...f.versionTags.map((vt) => h('span', { class: 'aips-badge aips-badge-warn' }, vt)),
+                            ...f.versionTags.map((vt) => h('span', { class: 'aips-badge aips-badge-warn' }, VERSION_LABELS[vt] || vt)),
                           ]),
                           h('div', { class: 'aips-row-gap aips-shrink-0' }, [
                             item.localUnhearted
@@ -768,9 +765,9 @@ export function createMainPage(ctx, service, { openSettings }) {
                       ]
                     );
                   })
-            : snap.diff.allRemovals.length === 0
+            : removals.value.length === 0
               ? h('p', { class: 'aips-muted aips-text-sm' }, '没有需要清理的曲目。')
-              : renderRows(snap.diff.allRemovals, 'cleanup', (rm) =>
+              : renderRows(removals.value, 'cleanup', (rm) =>
                     h('label', { class: 'aips-inline-row aips-check-row', key: rm.id }, [
                       h('div', { class: 'aips-row-gap' }, [
                         h('input', {

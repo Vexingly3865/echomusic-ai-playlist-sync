@@ -229,3 +229,11 @@ test('手动纠正优先于普通推荐，旧版排除词不再影响本地、�
   local.fit([], [{ ...profiles[0], excludeKeywords: ['remix'] }]);
   assert.deepEqual(local.predict(feature).listIds, ['1']);
 });
+
+test('精选集、黑胶、重制和重录分别识别，均降低发行年份权重', () => {
+  for (const [album_name, tag] of [['精选集', 'collection'], ['黑胶', 'vinyl'], ['Remastered', 'remaster'], ['重录', 'rerecord']]) {
+    const { feature } = mkFeat({ album_name });
+    assert.deepEqual(feature.versionTags, [tag]);
+    assert.equal(feature.isRerecordSuspect, true);
+  }
+});

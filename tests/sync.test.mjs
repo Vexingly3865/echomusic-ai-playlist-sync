@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { AiPlaylistSyncService } from '../src/service.js';
 import { buildClassificationMessages } from '../src/classifier/promptBuilder.js';
 import { normalizeRemoteTrack } from '../src/kugou/client.js';
+import { applyManualSelection, previewRemovals } from '../src/sync/preview.js';
 import { executeSyncPlan } from '../src/sync/runner.js';
 
 // 使用真实内存 SQLite，所有歌单、模型和宿主操作都在测试进程中模拟。
@@ -1142,4 +1143,55 @@ test('清理过期缓存分时限执行，保留设置、忽略清单和整理�
   assert.deepEqual(await db.getSettings(), settings);
   assert.deepEqual(await db.getIgnoredTracks(), ignored);
   assert.equal((await db.getSyncRuns()).length, 1);
+});
+
+async function exclusiveFixture(t) {
+  const f = await auditFixture(t);
+  const snap = await f.service.scanAndPreview();
+  for (const row of snap.diff.allRemovals) row.selected = false;
+  for (const item of snap.predictions) item.skipped = true;
+  const song = snap.predictions.find((p) => p.track.fileId === 3);
+  applyManualSelection(song, ['4'], snap.profiles);
+  return { ...f, song, snap };
+}
+
+test('普通分类转入独占歌单时，先核对新归属再移出原歌单，整批可撤销', async (t) => {
+  const { service, lists, snap, song, writes } = await exclusiveFixture(t);
+  const pending = () => previewRemovals(snap).filter((r) => r.selected);
+  assert.equal(pending().length, 1);
+  assert.equal(song.needsReview, false);
+  applyManualSelection(song, [], snap.profiles);
+  assert.equal(song.needsReview, true);
+  assert.equal(pending().length, 0);
+  applyManualSelection(song, ['4'], snap.profiles);
+  const result = await service.runConfirmedSync();
+  assert.deepEqual(writes, [['add', '4', 3], ['remove', '2', 3]]);
+  await service.rollbackRun(result.runId);
+  assert.ok(lists[2].ids.includes(3));
+  assert.deepEqual(lists[4].ids, [1]);
+});
+
+test('专题写入未生效时保留原记录，取消勾选移出后只新增', async (t) => {
+  const { service, lists, writes, snap } = await exclusiveFixture(t);
+  const add = service.kugou.addTracksRaw;
+  service.kugou.addTracksRaw = async () => {};
+  await assert.rejects(service.runConfirmedSync(), /保留原歌单/);
+  assert.ok(lists[2].ids.includes(3));
+  assert.deepEqual(writes, []);
+  service.kugou.addTracksRaw = add;
+  previewRemovals(snap).find((r) => r.reasonType === 'exclusive_move').selected = false;
+  await service.runConfirmedSync();
+  assert.deepEqual(writes, [['add', '4', 3]]);
+});
+
+test('仅有独占歌单时仍预览未归类歌曲，不强制分配，空目录不产生候选', async (t) => {
+  const { service, lists } = await fixture(t);
+  delete lists[2];
+  delete lists[3];
+  await service.db.saveSettings({ classifierMode: 'local', playlistGroups: { 4: 'exclusive' } });
+  const snap = await service.scanAndPreview();
+  assert.equal(snap.predictions.length, 3);
+  assert.ok(snap.predictions.every((p) => p.needsReview && !p.selectedListIds.length));
+  delete lists[4];
+  assert.equal((await service.scanAndPreview()).predictions.length, 0);
 });

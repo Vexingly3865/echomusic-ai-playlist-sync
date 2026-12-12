@@ -55,7 +55,8 @@ export function inspectLibrary(library, store) {
     candidates.push({ trackKey: key, track, existing });
   }
   const missing = diff.toClassify.map(({ track, missingDimensions }) => ({
-    track, detail: '缺少' + missingDimensions.map((dim) => PLAYLIST_GROUPS[dim] || dim).join('、'),
+    track, detail: missingDimensions.length
+      ? '缺少' + missingDimensions.map((dim) => PLAYLIST_GROUPS[dim] || dim).join('、') : '尚未归入专题',
   }));
   const unliked = diff.nonHeartRemovals.map((r) => ({ track: r.track, detail: r.listName }));
   return { duplicates, missing, conflicts, unliked, candidates };

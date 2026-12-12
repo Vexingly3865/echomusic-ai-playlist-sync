@@ -251,16 +251,18 @@ export async function executeSyncPlan({
     const minMs = Number(settings.throttleMinMs ?? 300);
     const maxMs = Number(settings.throttleMaxMs ?? 600);
 
-    const removePlanned = async () => {
+    const removePlanned = async (movesOnly = false) => {
       for (const [listId, group] of delByList) {
+        const planned = group.items.filter((row) => (row.reasonType === 'exclusive_move') === movesOnly);
+        if (!planned.length) continue;
         if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
-        updateTaskItem(listId, { status: 'running', detail: `正在清理 ${group.items.length} 首...` });
+        updateTaskItem(listId, { status: 'running', detail: `正在清理 ${planned.length} 首...` });
 
         // 二次复核：仅删除仍在该歌单且确实应删的条目
         const livePl = await kugouClient.readPlaylistTracks(listId, group.listName, signal);
         const liveByFileId = new Map(livePl.tracks.map((t) => [String(t.fileId), t]));
 
-        const validItems = group.items.filter((it) => {
+        const validItems = planned.filter((it) => {
           const liveTrack = liveByFileId.get(String(it.fileId));
           if (!liveTrack || liveTrack.trackKey !== it.track.trackKey) return false;
           if (it.reasonType === 'exclusive_conflict' && !hasTrackMatch(liveTrack, exclusiveSet)) return false;
@@ -369,6 +371,11 @@ export async function executeSyncPlan({
       });
     }
 
+    const moves = (plan.removals || []).filter((row) => row.selected && row.reasonType === 'exclusive_move');
+    if (moves.length) {
+      await verifyAuditTargets(kugouClient, { ...plan, removals: moves }, profiles, signal);
+      await removePlanned(true);
+    }
     if (plan.audit && plannedRemoveCount) {
       if (failedAdds.length) throw new Error('复查建议未能全部写入，已保留原歌单。成功新增的歌曲可从整理记录中撤销');
       await verifyAuditTargets(kugouClient, plan, profiles, signal);

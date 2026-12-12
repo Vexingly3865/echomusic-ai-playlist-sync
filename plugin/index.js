@@ -95,13 +95,23 @@ const DIMENSION_LABELS = {
   other: '其他自定义维度',
 };
 
+const VERSION_LABELS = {
+  live: '现场版', piano: '钢琴版', ambient: '氛围版', opera: '戏腔版', remix: '混音版',
+  rerecord: '重录版', remaster: '重制版', collection: '精选集', vinyl: '黑胶',
+  alternate: '其他版本', instrumental: '纯音乐 / 伴奏', cover: '翻唱版',
+};
+
 const VERSION_PATTERNS = [
   { tag: 'live', re: /\b(?:live|concert|unplugged|现场|演唱会|音乐会|首唱)\b|现场版|演唱会版|live版/i },
   { tag: 'piano', re: /钢琴(?:现场|独奏|弹唱|伴奏)?版|piano\s*(?:ver|version|arr|live)|纯钢琴/i },
   { tag: 'ambient', re: /氛围版|ambient|chill|lofi|lo-fi|轻音乐|助眠/i },
   { tag: 'opera', re: /戏腔版|戏腔|京剧|昆曲/i },
   { tag: 'remix', re: /\b(?:remix|dj|club|mix|edit|mashup|电音版|混音)\b/i },
-  { tag: 'rerecord', re: /重录|重錄|重制|重製|重唱|新版|经典版|苏打绿版|taylor.?s\s*version|remaster(?:ed)?|精选|精選|黑胶|202\d版|·202\d/i },
+  { tag: 'rerecord', re: /重录|重錄|重唱|苏打绿版|taylor.?s\s*version|re[- ]?record(?:ed|ing)?\b/i },
+  { tag: 'remaster', re: /重制|重製|remaster(?:ed)?/i },
+  { tag: 'collection', re: /精选|精選|合辑|合輯/i },
+  { tag: 'vinyl', re: /黑胶|黑膠|\bvinyl\b/i },
+  { tag: 'alternate', re: /新版|经典版|經典版|202\d版|·202\d/i },
   { tag: 'instrumental', re: /纯音乐|純音樂|伴奏|instrumental|orchestral|管弦乐/i },
   { tag: 'cover', re: /翻唱|翻自|cover\b/i },
 ];
@@ -128,6 +138,7 @@ __exports.DEFAULT_SETTINGS = DEFAULT_SETTINGS;
 __exports.KNOWN_PLAYLIST_PRESETS = KNOWN_PLAYLIST_PRESETS;
 __exports.PLAYLIST_GROUPS = PLAYLIST_GROUPS;
 __exports.DIMENSION_LABELS = DIMENSION_LABELS;
+__exports.VERSION_LABELS = VERSION_LABELS;
 __exports.VERSION_PATTERNS = VERSION_PATTERNS;
 __exports.GAME_ALBUM_KEYWORDS = GAME_ALBUM_KEYWORDS;
 __exports.DEFAULT_LLM_PROFILE = DEFAULT_LLM_PROFILE;
@@ -247,6 +258,8 @@ function buildClassificationMessages({
     `1. 返回的每个歌单名必须严格出自以下白名单：${JSON.stringify(allowedNames)}。`,
     '2. **独占互斥规则**：若某首歌属于独占歌单（如特定游戏/专题原声歌单），只返回该独占歌单，禁止同时返回任何场景或年代歌单。',
     '3. **多维度覆盖规则**：对于非独占歌曲，应覆盖其缺失的每一个普通维度（例如同时给出至少 1 个场景歌单 + 至少 1 个年代歌单）；同一维度内允许跨类多选。',
+    ...(enabledProfiles.length && enabledProfiles.every((p) => p.isExclusive)
+      ? ['只有独占专题。不符合任何专题时返回空 playlists，不强行归入。'] : []),
     '4. **年代判定规则**：年代类歌单按「原曲走红与传唱/翻红年代及各代听众熟悉度」判断，不要被重录版/精选集/Live 版的新发行年份误导；跨代流行或近年翻红的老歌可同时选多个年代。',
     '5. **版本感知规则**：同曲不同版本（如氛围版 vs 戏腔版、钢琴现场版 vs 原版、DJ/Remix 版）按该具体版本的实际编曲、节奏与氛围判断。',
     '6. **对齐用户品味**：高度参考 `similarHistory`（用户曲库里最相似的历史歌曲及其真实归属）和各歌单的代表曲目，保持与用户已有歌单高度一致的分类标准。',
@@ -2059,7 +2072,8 @@ function computeSyncDiff({
       if (!covered) missingDimensions.push(dim);
     }
 
-    if (missingDimensions.length > 0) {
+    // 只有专题时也要让未归类的红心参与判断，允许模型不选择任何专题。
+    if (missingDimensions.length > 0 || (!normalDimensions.length && exclusivePlaylists.length)) {
       toClassify.push({
         track,
         existingPlaylists,
@@ -2205,7 +2219,7 @@ function extractTrackFeature(track, albumCacheMap = new Map(), cachedFeature = n
   const versionTags = detectVersionTags(track.name, track.albumName);
   const publishYear = extractPublishYear(track.publishDate);
   const isRerecordSuspect =
-    versionTags.includes('rerecord') ||
+    versionTags.some((tag) => ['rerecord', 'remaster', 'collection', 'vinyl', 'alternate'].includes(tag)) ||
     (versionTags.includes('live') && publishYear >= 2015) ||
     /精选|精選|经典|經典|合辑|合輯|演唱会|演唱會/.test(track.albumName || '');
   const isVersionSensitive = versionTags.some((t) =>
@@ -3298,6 +3312,62 @@ __exports.ClassificationOrchestrator = ClassificationOrchestrator;
 
 });
 
+__define("./sync/preview.js", (__require, __exports) => {
+const { enforcePlaylistConstraints } = __require("./classifier/rules.js");
+
+// 为可能转入独占专题的歌曲保存原歌单中的精确记录。别名匹配或重复记录留待下次体检。
+function prepareMoves(predictions, lists) {
+  const originals = new Map();
+  for (const list of lists) {
+    const rows = new Map();
+    for (const track of list.tracks) {
+      rows.set(track.trackKey, rows.has(track.trackKey) ? null : track);
+    }
+    originals.set(list.listId, rows);
+  }
+  for (const item of predictions) {
+    item.moveRows = [];
+    for (const { listId, name } of item.existingPlaylists) {
+      const track = originals.get(listId)?.get(item.trackKey);
+      if (!track?.fileId) continue;
+      item.moveRows.push({
+        id: `move:${listId}:${track.fileId}`, listId, listName: name, fileId: track.fileId, track,
+        reasonType: 'exclusive_move', reasonText: '转入独占专题后移出', selected: true,
+      });
+    }
+  }
+}
+
+function previewRemovals(snap, forExecution = false) {
+  const rows = [...snap.diff.allRemovals];
+  const exclusive = new Set(snap.profiles.filter((p) => p.isExclusive && p.enabled !== false).map((p) => p.listId));
+  for (const item of snap.predictions) {
+    if (item.skipped || item.ignorePermanent || item.localUnhearted || !item.moveRows?.length) continue;
+    const target = item.selectedListIds.find((id) => exclusive.has(id));
+    if (!target) continue;
+    for (const row of item.moveRows) {
+      rows.push(forExecution ? { ...row, requiredLists: [target] } : row);
+    }
+  }
+  return rows;
+}
+
+function applyManualSelection(item, listIds, profiles) {
+  item.selectedListIds = [...new Set(listIds)];
+  const checked = enforcePlaylistConstraints(item.selectedListIds, profiles, item.missingDimensions);
+  item.needsReview = item.localUnhearted || !checked.valid;
+  item.manuallyEdited = true;
+  item.source = 'manual';
+  item.skipped = false;
+  item.ignorePermanent = false;
+}
+
+__exports.prepareMoves = prepareMoves;
+__exports.previewRemovals = previewRemovals;
+__exports.applyManualSelection = applyManualSelection;
+
+});
+
 __define("./sync/health.js", (__require, __exports) => {
 const { getTrackMatchKeys } = __require("./kugou/client.js");
 const { buildMatchKeySet, hasTrackMatch } = __require("./kugou/diff.js");
@@ -3356,7 +3426,8 @@ function inspectLibrary(library, store) {
     candidates.push({ trackKey: key, track, existing });
   }
   const missing = diff.toClassify.map(({ track, missingDimensions }) => ({
-    track, detail: '缺少' + missingDimensions.map((dim) => PLAYLIST_GROUPS[dim] || dim).join('、'),
+    track, detail: missingDimensions.length
+      ? '缺少' + missingDimensions.map((dim) => PLAYLIST_GROUPS[dim] || dim).join('、') : '尚未归入专题',
   }));
   const unliked = diff.nonHeartRemovals.map((r) => ({ track: r.track, detail: r.listName }));
   return { duplicates, missing, conflicts, unliked, candidates };
@@ -3797,16 +3868,18 @@ async function executeSyncPlan({
     const minMs = Number(settings.throttleMinMs ?? 300);
     const maxMs = Number(settings.throttleMaxMs ?? 600);
 
-    const removePlanned = async () => {
+    const removePlanned = async (movesOnly = false) => {
       for (const [listId, group] of delByList) {
+        const planned = group.items.filter((row) => (row.reasonType === 'exclusive_move') === movesOnly);
+        if (!planned.length) continue;
         if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
-        updateTaskItem(listId, { status: 'running', detail: `正在清理 ${group.items.length} 首...` });
+        updateTaskItem(listId, { status: 'running', detail: `正在清理 ${planned.length} 首...` });
 
         // 二次复核：仅删除仍在该歌单且确实应删的条目
         const livePl = await kugouClient.readPlaylistTracks(listId, group.listName, signal);
         const liveByFileId = new Map(livePl.tracks.map((t) => [String(t.fileId), t]));
 
-        const validItems = group.items.filter((it) => {
+        const validItems = planned.filter((it) => {
           const liveTrack = liveByFileId.get(String(it.fileId));
           if (!liveTrack || liveTrack.trackKey !== it.track.trackKey) return false;
           if (it.reasonType === 'exclusive_conflict' && !hasTrackMatch(liveTrack, exclusiveSet)) return false;
@@ -3915,6 +3988,11 @@ async function executeSyncPlan({
       });
     }
 
+    const moves = (plan.removals || []).filter((row) => row.selected && row.reasonType === 'exclusive_move');
+    if (moves.length) {
+      await verifyAuditTargets(kugouClient, { ...plan, removals: moves }, profiles, signal);
+      await removePlanned(true);
+    }
     if (plan.audit && plannedRemoveCount) {
       if (failedAdds.length) throw new Error('复查建议未能全部写入，已保留原歌单。成功新增的歌曲可从整理记录中撤销');
       await verifyAuditTargets(kugouClient, plan, profiles, signal);
@@ -4628,6 +4706,7 @@ const { extractTrackFeature } = __require("./classifier/features.js");
 const { buildTrainingDataset, LocalPlaylistModel } = __require("./classifier/localModel.js");
 const { ClassificationOrchestrator } = __require("./classifier/index.js");
 const { LlmClient } = __require("./classifier/llmClient.js");
+const { prepareMoves, previewRemovals } = __require("./sync/preview.js");
 const { executeSyncPlan, rollbackSyncRun } = __require("./sync/runner.js");
 const { auditSuggestions, buildAuditPlan, inspectLibrary } = __require("./sync/health.js");
 const { buildRetryPlan } = __require("./sync/retry.js");
@@ -4916,6 +4995,7 @@ class AiPlaylistSyncService {
       return a.confidence - b.confidence;
     });
 
+    if (profiles.some((p) => p.isExclusive)) prepareMoves(classifyResult.predictions, aiLoaded);
     this.lastSnapshot = {
       scannedAt: Date.now(),
       full,
@@ -5113,7 +5193,8 @@ class AiPlaylistSyncService {
     const plan = {
       userId: snap.userId,
       likedCountBefore: snap.liked.tracks.length,
-      removals: snap.diff.circuitBreaker.tripped ? [] : snap.diff.allRemovals,
+      prefix: settings.prefix,
+      removals: snap.diff.circuitBreaker.tripped ? [] : previewRemovals(snap, true),
       additions: [...addMap.values()],
       feedbackEntries,
       ignoreEntries,
@@ -5783,7 +5864,8 @@ __exports.createRunDetails = createRunDetails;
 });
 
 __define("./ui/MainPage.js", (__require, __exports) => {
-const { DIMENSION_LABELS } = __require("./constants.js");
+const { applyManualSelection, previewRemovals } = __require("./sync/preview.js");
+const { DIMENSION_LABELS, VERSION_LABELS } = __require("./constants.js");
 const { usageLabel } = __require("./classifier/batches.js");
 const { createVirtualList } = __require("./ui/VirtualList.js");
 const { createHealthPanel } = __require("./ui/HealthPanel.js");
@@ -6008,13 +6090,8 @@ function createMainPage(ctx, service, { openSettings }) {
           }
           cur.add(id);
         }
-        item.selectedListIds = [...cur];
+        applyManualSelection(item, [...cur], snapshot.value.profiles);
         picked.value.delete(item.trackKey);
-        item.manuallyEdited = true;
-        item.source = 'manual';
-        item.reasons = ['确认整理后会记住本次选择'];
-        item.skipped = false;
-        item.ignorePermanent = false;
       };
 
       const handleRejudge = async (items) => {
@@ -6064,11 +6141,12 @@ function createMainPage(ctx, service, { openSettings }) {
         }
       };
 
+      const removals = computed(() => snapshot.value ? previewRemovals(snapshot.value) : []);
       const pendingActionCounts = computed(() => {
         if (!snapshot.value) return { removals: 0, addEntries: 0, ignores: 0 };
-        const removals = snapshot.value.diff.circuitBreaker.tripped
+        const removeCount = snapshot.value.diff.circuitBreaker.tripped
           ? 0
-          : snapshot.value.diff.allRemovals.filter((r) => r.selected).length;
+          : removals.value.filter((r) => r.selected).length;
         let addEntries = 0;
         let ignores = 0;
         for (const p of snapshot.value.predictions) {
@@ -6080,7 +6158,7 @@ function createMainPage(ctx, service, { openSettings }) {
           const existingIds = new Set(p.existingPlaylists.map((e) => String(e.listId)));
           addEntries += p.selectedListIds.filter((id) => !existingIds.has(String(id))).length;
         }
-        return { removals, addEntries, ignores };
+        return { removals: removeCount, addEntries, ignores };
       });
 
       const finish = (res, likedCount, warnings) => {
@@ -6404,7 +6482,7 @@ function createMainPage(ctx, service, { openSettings }) {
                   disabled: busy.value,
                   onClick: () => (previewSubTab.value = 'cleanup'),
                 },
-                `待清理 (${snap.diff.allRemovals.length})`
+                `待清理 (${removals.value.length})`
               ),
             ]),
             h('div', { class: 'aips-row-gap' }, [
@@ -6467,7 +6545,7 @@ function createMainPage(ctx, service, { openSettings }) {
                             item.localUnhearted
                               ? h('span', { class: 'aips-badge aips-badge-danger' }, '本地已取消红心（云端残留）')
                               : h('span', { class: 'aips-badge' }, sourceBadgeLabel(item.source)),
-                            ...f.versionTags.map((vt) => h('span', { class: 'aips-badge aips-badge-warn' }, vt)),
+                            ...f.versionTags.map((vt) => h('span', { class: 'aips-badge aips-badge-warn' }, VERSION_LABELS[vt] || vt)),
                           ]),
                           h('div', { class: 'aips-row-gap aips-shrink-0' }, [
                             item.localUnhearted
@@ -6553,9 +6631,9 @@ function createMainPage(ctx, service, { openSettings }) {
                       ]
                     );
                   })
-            : snap.diff.allRemovals.length === 0
+            : removals.value.length === 0
               ? h('p', { class: 'aips-muted aips-text-sm' }, '没有需要清理的曲目。')
-              : renderRows(snap.diff.allRemovals, 'cleanup', (rm) =>
+              : renderRows(removals.value, 'cleanup', (rm) =>
                     h('label', { class: 'aips-inline-row aips-check-row', key: rm.id }, [
                       h('div', { class: 'aips-row-gap' }, [
                         h('input', {

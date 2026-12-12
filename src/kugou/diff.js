@@ -152,7 +152,8 @@ export function computeSyncDiff({
       if (!covered) missingDimensions.push(dim);
     }
 
-    if (missingDimensions.length > 0) {
+    // 只有专题时也要让未归类的红心参与判断，允许模型不选择任何专题。
+    if (missingDimensions.length > 0 || (!normalDimensions.length && exclusivePlaylists.length)) {
       toClassify.push({
         track,
         existingPlaylists,
