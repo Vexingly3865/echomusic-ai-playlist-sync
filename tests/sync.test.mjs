@@ -991,3 +991,155 @@ test('复查跳过漏答、无效目标和维度缺失，执行前歌单或手�
   await assert.rejects(service.applyAudit(keys), /分组或说明已变化/);
   assert.deepEqual(writes, []);
 });
+
+async function batchFixture(t, concurrency = 1) {
+  const f = await fixture(t);
+  f.lists[1].ids.push(5, 6, 7, 8);
+  await f.service.db.saveSettings({
+    classifierMode: 'cloud', llmBatchSize: 1, llmConcurrency: concurrency,
+    playlistGroups: { 2: 'scene', 3: 'era', 4: 'exclusive' },
+    playlistRules: { 2: { description: '工作' }, 3: { description: '年代' }, 4: { description: '专题' } },
+  });
+  return f;
+}
+
+const successfulBatch = (items) => ({
+  results: items.map((p) => ({ id: p.trackKey, playlists: ['2', '3'], confidence: 0.9 })),
+});
+
+test('分类与重判遵循并发上限，乱序返回不串歌，缓存写入覆盖全部成功批次', async (t) => {
+  const { service } = await batchFixture(t, 2);
+  let active = 0;
+  let peak = 0;
+  const seen = [];
+  service.llmClient.classifyBatch = async (_profile, items) => {
+    peak = Math.max(++active, peak);
+    const id = items[0].track.fileId;
+    seen.push(id);
+    await new Promise((resolve) => setTimeout(resolve, id % 2 ? 10 : 1));
+    active--;
+    const result = successfulBatch(items);
+    result.results[0].reason = '曲目' + id;
+    return result;
+  };
+  const { predictions } = await service.scanAndPreview();
+  assert.equal(peak, 2);
+  assert.deepEqual(seen, [3, 4, 5, 6, 7, 8]);
+  for (const item of predictions) assert.deepEqual(item.reasons, ['曲目' + item.track.fileId]);
+  const second = await service.scanAndPreview();
+  assert.equal(second.cachedPredictionCount, 6);
+  assert.equal(seen.length, 6);
+  peak = 0;
+  await service.reclassifyItemsWithLlm(second.predictions);
+  assert.equal(peak, 2);
+  assert.equal(active, 0);
+});
+
+test('完整扫描中断后可跨服务重启续跑，只有已经有效回答的歌曲被复用', async (t) => {
+  const { service, ctx } = await batchFixture(t);
+  const controller = new AbortController();
+  const calls = [];
+  service.llmClient.classifyBatch = async (_profile, items) => {
+    calls.push(items[0].track.fileId);
+    if (calls.length === 2) return { results: [] };
+    if (calls.length === 3) {
+      controller.abort();
+      throw new DOMException('已停止', 'AbortError');
+    }
+    return successfulBatch(items);
+  };
+  await assert.rejects(service.scanAndPreview(null, controller.signal, { full: true }), { name: 'AbortError' });
+  assert.equal(service.lastSnapshot, null);
+  assert.equal(service.syncBusy, false);
+  const other = new AiPlaylistSyncService(ctx);
+  await other.init();
+  other.llmClient.classifyBatch = service.llmClient.classifyBatch;
+  const result = await other.scanAndPreview();
+  assert.equal(result.cachedPredictionCount, 1);
+  assert.deepEqual(calls, [3, 4, 5, 4, 5, 6, 7, 8]);
+  assert.equal(result.predictions.length, 6);
+  assert.equal((await other.scanAndPreview()).cachedPredictionCount, 6);
+});
+
+test('模型请求失败可单独重试，漏答仍静默保留本地推荐，统计包含真实请求与重判', async (t) => {
+  const { service, ctx } = await batchFixture(t);
+  let requests = 0;
+  ctx.net.request = async ({ body }) => {
+    const n = ++requests;
+    if (n === 1) return { status: 401, data: {} };
+    const items = JSON.parse(JSON.parse(body).messages[1].content.split('\n').at(-1));
+    const results = n === 2 ? [] : items.map(({ id }) => ({ id, playlists: ['2', '3'] }));
+    return { status: 200, data: {
+      usage: n === 2 ? null : { prompt_tokens: 7, completion_tokens: 5 },
+      choices: [{ message: { content: JSON.stringify({ results }) } }],
+    } };
+  };
+  const snap = await service.scanAndPreview();
+  assert.deepEqual(snap.usage, { calls: 6, tokens: 48, reported: 4 });
+  const failed = snap.predictions.filter((p) => p.requestFailed);
+  assert.equal(failed.length, 1);
+  assert.equal(snap.warnings.length, 1);
+  assert.equal(failed[0].track.fileId, 3);
+  const missed = snap.predictions.find((p) => p.track.fileId === 4);
+  assert.equal(missed.source, missed.localPrediction.source);
+  assert.equal(missed.needsReview, missed.localPrediction.needsReview);
+  await service.reclassifyItemsWithLlm(failed);
+  assert.equal(failed[0].requestFailed, false);
+  assert.deepEqual(snap.usage, { calls: 7, tokens: 60, reported: 5 });
+  assert.equal((await service.db.getLlmProfiles())[0].meter, undefined);
+});
+
+test('中断的旧歌复查仅复用通过校验的归属，完成后再次复查重新请求', async (t) => {
+  const { service, calls, writes } = await auditFixture(t);
+  await service.db.saveSettings({ llmBatchSize: 1 });
+  await service.checkHealth();
+  const controller = new AbortController();
+  const first = await service.auditSongs('', {
+    signal: controller.signal, onProgress: (n) => { if (n === 1) controller.abort(); },
+  });
+  assert.equal(first.stopped, true);
+  assert.equal(first.answered, 1);
+  assert.deepEqual(calls, [[1]]);
+  await service.checkHealth();
+  const next = await service.auditSongs();
+  assert.equal(next.cachedCount, 1);
+  assert.equal(next.answered, 3);
+  assert.deepEqual(calls, [[1], [2], [3]]);
+  assert.deepEqual(next.changes.map((c) => c.title), ['歌手 - 曲目1', '歌手 - 曲目2', '歌手 - 曲目3']);
+  assert.equal((await service.auditSongs()).cachedCount, 0);
+  assert.deepEqual(calls, [[1], [2], [3], [1], [2], [3]]);
+  assert.deepEqual(writes, []);
+});
+
+test('清理过期缓存分时限执行，保留设置、忽略清单和整理记录', async (t) => {
+  const f = await batchFixture(t);
+  const { service } = f;
+  const { db } = service;
+  service.llmClient.classifyBatch = async (_p, items) => successfulBatch(items);
+  await service.scanAndPreview();
+  const settings = await db.getSettings();
+  await db.setKv('remote_models:test', ['test']);
+  await db.upsertAlbumCacheBatch([{ albumId: '1', albumName: '测试', intro: '简介' }]);
+  const args = addPlan(f, [4]);
+  service.kugou.addTracksRaw = async () => f.lists[2].ids.push(4);
+  await executeSyncPlan(args);
+  await db.addIgnoredTrack(normalizeRemoteTrack(rawTrack(11)));
+  const ignored = await db.getIgnoredTracks();
+  await db.setKv('scan:v1:7:audit', ['progress']);
+  const day = 86400000;
+  const now = Date.now();
+  await db.pruneExpiredCaches(now + day * 2);
+  assert.equal(await db.getKv('scan:v1:7:audit'), null);
+  assert.deepEqual(await db.getKv('remote_models:test'), ['test']);
+  await db.pruneExpiredCaches(now + 8 * day);
+  assert.equal(await db.getKv('remote_models:test'), null);
+  assert.equal((await db.getAlbumCacheMap()).size, 1);
+  await db.pruneExpiredCaches(now + 31 * day);
+  assert.equal((await db.getAlbumCacheMap()).size, 0);
+  assert.ok((await db.getAllTrackFeatures()).size);
+  await db.pruneExpiredCaches(now + 91 * day);
+  assert.equal((await db.getAllTrackFeatures()).size, 0);
+  assert.deepEqual(await db.getSettings(), settings);
+  assert.deepEqual(await db.getIgnoredTracks(), ignored);
+  assert.equal((await db.getSyncRuns()).length, 1);
+});

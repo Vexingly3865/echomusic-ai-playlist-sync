@@ -1,4 +1,6 @@
 import { buildClassificationMessages, buildDescriptionMessages, parseLlmClassificationJson, parsePlaylistDescriptions } from './promptBuilder.js';
+import { recordTokens } from './batches.js';
+import { sleepAbortable } from '../kugou/client.js';
 
 function normalizeBaseUrl(baseUrl) {
   return String(baseUrl || '')
@@ -91,6 +93,9 @@ export class LlmClient {
         status: res.status,
         text: await res.text(),
       };
+    } catch (err) {
+      if (controller.signal.aborted && !signal?.aborted) throw new Error('大模型请求超时');
+      throw err;
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
@@ -190,7 +195,9 @@ export class LlmClient {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
       try {
+        if (profile.meter) profile.meter.calls++;
         const res = await this._postJson(url, headers, payload, Number(profile.timeoutMs || 60000), signal);
+        if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
         if (res.status < 200 || res.status >= 300) {
           let errMsg = `HTTP ${res.status}`;
           try {
@@ -226,6 +233,7 @@ export class LlmClient {
         }
 
         const data = JSON.parse(res.text);
+        recordTokens(profile.meter, data?.usage);
         const content = data?.choices?.[0]?.message?.content;
         if (typeof content !== 'string' || !content.trim()) {
           throw new Error('大模型响应中缺少 message.content');
@@ -236,9 +244,11 @@ export class LlmClient {
           model: data?.model || profile.model,
         };
       } catch (err) {
+        if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
         if (err?.name === 'AbortError') throw err;
         lastError = err;
         if (/大模型接口返回错误/.test(String(err?.message || ''))) throw err;
+        if (attempt + 1 < maxAttempts) await sleepAbortable(400 * 2 ** attempt, signal);
       }
     }
     throw lastError || new Error('大模型调用失败');

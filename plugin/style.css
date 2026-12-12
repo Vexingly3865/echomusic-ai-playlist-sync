@@ -411,6 +411,13 @@
 }
 .aips-target-tab:focus-visible { outline: 2px solid var(--aips-primary); outline-offset: -3px; }
 .aips-tab-count { background: var(--aips-hover-bg); border-radius: 9px; padding: 0 6px; font-size: 11px; }
+.aips-virtual {
+  max-height: min(64vh, 720px);
+  overflow: auto;
+  overflow-anchor: none;
+  scrollbar-gutter: stable;
+}
+.aips-virtual:focus-visible { outline: 2px solid var(--aips-primary); outline-offset: 2px; }
 .aips-review-bar .aips-song-query { flex: 1 1 156px; min-width: 0; max-width: 310px; }
 .aips-review-bar {
   grid-template-columns: minmax(0, 1fr);

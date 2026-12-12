@@ -1,4 +1,5 @@
 import { enforcePlaylistConstraints } from './rules.js';
+import { runBatches } from './batches.js';
 import { LlmClient } from './llmClient.js';
 
 // 用人工选择替换对应维度。只有缺失的维度交给模型补齐。
@@ -102,14 +103,10 @@ export class ClassificationOrchestrator {
     }
 
     let llmUsedCount = 0;
-    const totalBatches = Math.ceil(toLlm.length / batchSize);
-
-    for (let b = 0; b < toLlm.length; b += batchSize) {
-      if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
-      const chunk = toLlm.slice(b, b + batchSize);
-      const batchNo = Math.floor(b / batchSize) + 1;
-      if (onProgress) onProgress({ stage: 'llm', batchNo, totalBatches, done: b, total: toLlm.length });
-
+    await runBatches(toLlm, {
+      size: batchSize, concurrency: settings.llmConcurrency, signal, onProgress,
+    }, async (chunk, { batchNo, totalBatches }) => {
+      let saved = false;
       try {
         const { results } = await this.llmClient.classifyBatch(llmProfile, chunk, enabledProfiles, signal);
         const byId = new Map(results.map((r) => [r.id, r]));
@@ -126,19 +123,25 @@ export class ClassificationOrchestrator {
             item.source = llmProfile.providerType === 'ollama' ? 'local-llm' : 'cloud-llm';
             item.reasons = hit.reason ? [hit.reason] : ['大模型结合历史偏好推荐'];
             item.needsReview = hit.needsReview || (!checked.isExclusiveResult && checked.missingDimensions.length > 0);
-            if (checked.valid && keys.has(item)) cache.remember(keys.get(item), item);
+            if (checked.valid && keys.has(item)) {
+              cache.remember(keys.get(item), item);
+              saved = true;
+            }
             llmUsedCount++;
           }
         }
       } catch (err) {
         if (err?.name === 'AbortError') throw err;
-        warnings.push(`第 ${batchNo}/${totalBatches} 批大模型调用失败（${err.message}），该批已平滑回退至本地引擎并标黄待确认。`);
+        const message = String(err?.message || '请求未成功');
+        warnings.push(`第 ${batchNo}/${totalBatches} 批模型请求失败（${message}），已使用本地推荐并标为待确认。`);
         for (const item of chunk) {
+          item.requestFailed = true;
           item.needsReview = true;
-          item.reasons = [`大模型回退(${err.message.slice(0, 30)})`, ...item.reasons];
+          item.reasons = [`模型请求失败（${message.slice(0, 30)}）`, ...item.reasons];
         }
       }
-    }
+      if (saved) await cache.saveAnswers();
+    });
 
     // 补充歌单名称字段方便 UI 渲染
     for (const item of predictions) {
@@ -166,6 +169,7 @@ export class ClassificationOrchestrator {
       if (!hit || hit.playlists.length === 0) continue;
       const checked = constrain(item, hit.playlists, enabledProfiles);
       if (checked.listIds.length > 0) {
+        item.requestFailed = false;
         item.manuallyEdited = false;
         item.selectedListIds = checked.listIds;
         item.selectedPlaylistNames = checked.listIds.map((id) => profileById.get(id)?.name || id);

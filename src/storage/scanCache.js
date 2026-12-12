@@ -13,9 +13,11 @@ function validSnapshot(snap, list) {
 
 // 只缓存规范化的歌单曲目，不缓存宿主原始响应。确认执行和撤销始终实读。
 export class ScanCache {
-  constructor(db, userId, full) {
+  constructor(db, userId, full, kind = 'answers') {
     this.db = db;
     this.prefix = 'scan:v1:' + userId + ':';
+    this.answerKey = this.prefix + kind;
+    this.writes = Promise.resolve();
     this.full = full;
     this.hits = 0;
     this.answers = new Map();
@@ -46,7 +48,7 @@ export class ScanCache {
 
   async loadAnswers() {
     if (this.full) return;
-    const rows = await this.db.getKv(this.prefix + 'answers', []).catch(() => []);
+    const rows = await this.db.getKv(this.answerKey, []).catch(() => []);
     if (Array.isArray(rows)) {
       for (const row of rows) {
         if (row?.key && Array.isArray(row.playlists) && Date.now() - row.at < MAX_AGE) this.answers.set(row.key, row);
@@ -70,6 +72,11 @@ export class ScanCache {
   }
 
   async saveAnswers() {
-    await this.db.setKv(this.prefix + 'answers', [...this.answers.values()].slice(-2000)).catch(() => {});
+    // 各并发批次共用写入队列，较慢的旧快照不会覆盖较新的进度。
+    this.writes = this.writes.then(() => {
+      const recent = [...this.answers.values()].filter((row) => Date.now() - row.at < MAX_AGE);
+      return this.db.setKv(this.answerKey, recent.slice(-2000));
+    }).catch(() => {});
+    await this.writes;
   }
 }

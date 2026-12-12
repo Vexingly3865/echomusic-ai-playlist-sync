@@ -1,4 +1,5 @@
 import { DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, PLAYLIST_GROUPS } from '../constants.js';
+import { concurrencyLimit } from '../classifier/batches.js';
 import { splitArtistAndTitle } from '../classifier/features.js';
 import { createCloudSync } from './CloudSync.js';
 
@@ -60,6 +61,7 @@ export function createSettingsPanel(ctx, service) {
       const savedOptions = ref('');
       const options = () => ({
         classifierMode: settings.classifierMode,
+        llmConcurrency: concurrencyLimit(settings.llmConcurrency),
         playlistGroups: { ...settings.playlistGroups },
         playlistRules: JSON.parse(JSON.stringify(settings.playlistRules)),
         activeLlmProfileId: settings.activeLlmProfileId,
@@ -380,6 +382,14 @@ export function createSettingsPanel(ctx, service) {
                 ...filteredModels.value.map((m) => h('option', { value: m }, m)),
               ]),
             ]) : null,
+          ]),
+          h('label', { class: 'aips-field' }, [
+            'AI 并发请求数',
+            h('select', {
+              class: 'aips-input', 'aria-label': 'AI 并发请求数', value: String(concurrencyLimit(settings.llmConcurrency)),
+              onChange: (e) => { settings.llmConcurrency = concurrencyLimit(e.target.value); },
+            }, [1, 2, 3, 4].map((n) => h('option', { value: String(n) }, n === 1 ? '1（默认）' : String(n)))),
+            h('span', { class: 'aips-muted aips-text-xs' }, '仅在本机生效。提高并发可加快多批次分类，遇到限流时请调低。'),
           ]),
           h('div', { class: 'aips-connection-test' }, [
             button(testing.value ? '测试中…' : '测试连接', testConnection),

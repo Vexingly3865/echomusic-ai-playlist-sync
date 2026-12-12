@@ -29,6 +29,7 @@ const DEFAULT_SETTINGS = {
   throttleMaxMs: 600,
   localThreshold: 0.42,
   llmBatchSize: 18,
+  llmConcurrency: 1,
   fewShotPerTrack: 4,
   fetchAlbumIntro: true,
   fetchLyrics: false,
@@ -130,6 +131,68 @@ __exports.DIMENSION_LABELS = DIMENSION_LABELS;
 __exports.VERSION_PATTERNS = VERSION_PATTERNS;
 __exports.GAME_ALBUM_KEYWORDS = GAME_ALBUM_KEYWORDS;
 __exports.DEFAULT_LLM_PROFILE = DEFAULT_LLM_PROFILE;
+
+});
+
+__define("./classifier/batches.js", (__require, __exports) => {
+// 并发上限只用于模型请求，歌单写入仍按顺序执行。
+function concurrencyLimit(value) {
+  return Math.min(4, Math.max(1, Math.floor(Number(value)) || 1));
+}
+
+async function runBatches(items, { size, concurrency, signal, onProgress }, processBatch) {
+  const limit = Math.max(1, Math.floor(Number(size)) || 18);
+  const totalBatches = Math.ceil(items.length / limit);
+  let next = 0;
+  let completed = 0;
+  let failure;
+  const worker = async () => {
+    while (!failure && next < totalBatches) {
+      const index = next++;
+      const batch = items.slice(index * limit, (index + 1) * limit);
+      const progress = { stage: 'llm', done: completed, total: items.length, batchNo: index + 1, totalBatches };
+      try {
+        onProgress?.(progress);
+        if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
+        await processBatch(batch, progress);
+        completed += batch.length;
+      } catch (err) {
+        failure ||= err || new Error('模型请求失败');
+      }
+    }
+  };
+  // 等待已经在途的请求收尾，避免停止后回包修改下一次预览。
+  await Promise.all(Array.from({ length: Math.min(concurrencyLimit(concurrency), totalBatches) }, worker));
+  if (failure) throw failure;
+}
+
+function usageMeter() {
+  return { calls: 0, tokens: 0, reported: 0 };
+}
+
+function recordTokens(meter, usage) {
+  if (!meter || !usage) return;
+  const input = usage.prompt_tokens ?? usage.input_tokens;
+  const output = usage.completion_tokens ?? usage.output_tokens;
+  const total = usage.total_tokens ?? (Number.isFinite(input) && Number.isFinite(output) ? input + output : null);
+  if (Number.isSafeInteger(total) && total >= 0) {
+    meter.tokens += total;
+    meter.reported++;
+  }
+}
+
+function usageLabel(meter) {
+  if (!meter?.calls) return '';
+  const tokenText = !meter.reported ? 'Token 未返回' :
+    `${meter.tokens.toLocaleString('zh-CN')} Token` + (meter.reported < meter.calls ? '（部分请求未返回用量）' : '');
+  return `模型请求 ${meter.calls} 次 · ${tokenText}`;
+}
+
+__exports.concurrencyLimit = concurrencyLimit;
+__exports.runBatches = runBatches;
+__exports.usageMeter = usageMeter;
+__exports.recordTokens = recordTokens;
+__exports.usageLabel = usageLabel;
 
 });
 
@@ -349,9 +412,11 @@ function validSnapshot(snap, list) {
 
 // 只缓存规范化的歌单曲目，不缓存宿主原始响应。确认执行和撤销始终实读。
 class ScanCache {
-  constructor(db, userId, full) {
+  constructor(db, userId, full, kind = 'answers') {
     this.db = db;
     this.prefix = 'scan:v1:' + userId + ':';
+    this.answerKey = this.prefix + kind;
+    this.writes = Promise.resolve();
     this.full = full;
     this.hits = 0;
     this.answers = new Map();
@@ -382,7 +447,7 @@ class ScanCache {
 
   async loadAnswers() {
     if (this.full) return;
-    const rows = await this.db.getKv(this.prefix + 'answers', []).catch(() => []);
+    const rows = await this.db.getKv(this.answerKey, []).catch(() => []);
     if (Array.isArray(rows)) {
       for (const row of rows) {
         if (row?.key && Array.isArray(row.playlists) && Date.now() - row.at < MAX_AGE) this.answers.set(row.key, row);
@@ -406,7 +471,12 @@ class ScanCache {
   }
 
   async saveAnswers() {
-    await this.db.setKv(this.prefix + 'answers', [...this.answers.values()].slice(-2000)).catch(() => {});
+    // 各并发批次共用写入队列，较慢的旧快照不会覆盖较新的进度。
+    this.writes = this.writes.then(() => {
+      const recent = [...this.answers.values()].filter((row) => Date.now() - row.at < MAX_AGE);
+      return this.db.setKv(this.answerKey, recent.slice(-2000));
+    }).catch(() => {});
+    await this.writes;
   }
 }
 
@@ -630,6 +700,16 @@ class PluginDatabase {
     const { sql, params } = this._kvStatement(key, value);
     const res = await this.db.run(sql, params);
     if (!res?.ok) throw new Error(res?.error || `保存配置 ${key} 失败`);
+  }
+
+  async pruneExpiredCaches(now = Date.now()) {
+    const day = 86400000;
+    await this._execTxChunked([
+      { sql: "DELETE FROM kv_store WHERE key GLOB 'scan:v1:*' AND updated_at < ?", params: [now - day] },
+      { sql: "DELETE FROM kv_store WHERE key GLOB 'remote_models:*' AND updated_at < ?", params: [now - 7 * day] },
+      { sql: 'DELETE FROM album_cache WHERE updated_at < ?', params: [now - 30 * day] },
+      { sql: 'DELETE FROM track_features WHERE updated_at < ?', params: [now - 90 * day] },
+    ]);
   }
 
   async invalidatePlaylists(ids) {
@@ -2726,6 +2806,8 @@ __exports.LocalPlaylistModel = LocalPlaylistModel;
 
 __define("./classifier/llmClient.js", (__require, __exports) => {
 const { buildClassificationMessages, buildDescriptionMessages, parseLlmClassificationJson, parsePlaylistDescriptions } = __require("./classifier/promptBuilder.js");
+const { recordTokens } = __require("./classifier/batches.js");
+const { sleepAbortable } = __require("./kugou/client.js");
 
 function normalizeBaseUrl(baseUrl) {
   return String(baseUrl || '')
@@ -2818,6 +2900,9 @@ class LlmClient {
         status: res.status,
         text: await res.text(),
       };
+    } catch (err) {
+      if (controller.signal.aborted && !signal?.aborted) throw new Error('大模型请求超时');
+      throw err;
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
@@ -2917,7 +3002,9 @@ class LlmClient {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
       try {
+        if (profile.meter) profile.meter.calls++;
         const res = await this._postJson(url, headers, payload, Number(profile.timeoutMs || 60000), signal);
+        if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
         if (res.status < 200 || res.status >= 300) {
           let errMsg = `HTTP ${res.status}`;
           try {
@@ -2953,6 +3040,7 @@ class LlmClient {
         }
 
         const data = JSON.parse(res.text);
+        recordTokens(profile.meter, data?.usage);
         const content = data?.choices?.[0]?.message?.content;
         if (typeof content !== 'string' || !content.trim()) {
           throw new Error('大模型响应中缺少 message.content');
@@ -2963,9 +3051,11 @@ class LlmClient {
           model: data?.model || profile.model,
         };
       } catch (err) {
+        if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
         if (err?.name === 'AbortError') throw err;
         lastError = err;
         if (/大模型接口返回错误/.test(String(err?.message || ''))) throw err;
+        if (attempt + 1 < maxAttempts) await sleepAbortable(400 * 2 ** attempt, signal);
       }
     }
     throw lastError || new Error('大模型调用失败');
@@ -3019,6 +3109,7 @@ __exports.LlmClient = LlmClient;
 
 __define("./classifier/index.js", (__require, __exports) => {
 const { enforcePlaylistConstraints } = __require("./classifier/rules.js");
+const { runBatches } = __require("./classifier/batches.js");
 const { LlmClient } = __require("./classifier/llmClient.js");
 
 // 用人工选择替换对应维度。只有缺失的维度交给模型补齐。
@@ -3122,14 +3213,10 @@ class ClassificationOrchestrator {
     }
 
     let llmUsedCount = 0;
-    const totalBatches = Math.ceil(toLlm.length / batchSize);
-
-    for (let b = 0; b < toLlm.length; b += batchSize) {
-      if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
-      const chunk = toLlm.slice(b, b + batchSize);
-      const batchNo = Math.floor(b / batchSize) + 1;
-      if (onProgress) onProgress({ stage: 'llm', batchNo, totalBatches, done: b, total: toLlm.length });
-
+    await runBatches(toLlm, {
+      size: batchSize, concurrency: settings.llmConcurrency, signal, onProgress,
+    }, async (chunk, { batchNo, totalBatches }) => {
+      let saved = false;
       try {
         const { results } = await this.llmClient.classifyBatch(llmProfile, chunk, enabledProfiles, signal);
         const byId = new Map(results.map((r) => [r.id, r]));
@@ -3146,19 +3233,25 @@ class ClassificationOrchestrator {
             item.source = llmProfile.providerType === 'ollama' ? 'local-llm' : 'cloud-llm';
             item.reasons = hit.reason ? [hit.reason] : ['大模型结合历史偏好推荐'];
             item.needsReview = hit.needsReview || (!checked.isExclusiveResult && checked.missingDimensions.length > 0);
-            if (checked.valid && keys.has(item)) cache.remember(keys.get(item), item);
+            if (checked.valid && keys.has(item)) {
+              cache.remember(keys.get(item), item);
+              saved = true;
+            }
             llmUsedCount++;
           }
         }
       } catch (err) {
         if (err?.name === 'AbortError') throw err;
-        warnings.push(`第 ${batchNo}/${totalBatches} 批大模型调用失败（${err.message}），该批已平滑回退至本地引擎并标黄待确认。`);
+        const message = String(err?.message || '请求未成功');
+        warnings.push(`第 ${batchNo}/${totalBatches} 批模型请求失败（${message}），已使用本地推荐并标为待确认。`);
         for (const item of chunk) {
+          item.requestFailed = true;
           item.needsReview = true;
-          item.reasons = [`大模型回退(${err.message.slice(0, 30)})`, ...item.reasons];
+          item.reasons = [`模型请求失败（${message.slice(0, 30)}）`, ...item.reasons];
         }
       }
-    }
+      if (saved) await cache.saveAnswers();
+    });
 
     // 补充歌单名称字段方便 UI 渲染
     for (const item of predictions) {
@@ -3186,6 +3279,7 @@ class ClassificationOrchestrator {
       if (!hit || hit.playlists.length === 0) continue;
       const checked = constrain(item, hit.playlists, enabledProfiles);
       if (checked.listIds.length > 0) {
+        item.requestFailed = false;
         item.manuallyEdited = false;
         item.selectedListIds = checked.listIds;
         item.selectedPlaylistNames = checked.listIds.map((id) => profileById.get(id)?.name || id);
@@ -3272,7 +3366,7 @@ function auditSuggestions(items, results, profiles) {
   const byId = new Map();
   for (const result of results) byId.set(result.id, byId.has(result.id) ? null : result);
   const changes = [];
-  let answered = 0;
+  const valid = [];
   for (const item of items) {
     const hit = byId.get(item.trackKey);
     if (!hit?.playlists?.length) continue;
@@ -3282,7 +3376,7 @@ function auditSuggestions(items, results, profiles) {
     const targets = [...new Set(resolved.map(([p]) => p.listId))];
     const checked = enforcePlaylistConstraints(targets, profiles);
     if (!checked.valid || targets.length !== checked.listIds.length) continue;
-    answered++;
+    valid.push({ id: item.trackKey, playlists: targets, reason: hit.reason });
     const existing = new Set(item.existing.map((p) => p.listId));
     const add = profiles.filter((p) => targets.includes(p.listId) && !existing.has(p.listId));
     const remove = item.existing.filter((p) => !targets.includes(p.listId));
@@ -3292,7 +3386,7 @@ function auditSuggestions(items, results, profiles) {
       reason: hit.reason || '模型建议调整分类',
     });
   }
-  return { answered, changes };
+  return { answered: valid.length, changes, valid };
 }
 
 function membership(rows) {
@@ -4525,6 +4619,7 @@ __exports.ConfigSync = ConfigSync;
 
 __define("./service.js", (__require, __exports) => {
 const { DEFAULT_LLM_PROFILE } = __require("./constants.js");
+const { runBatches, usageMeter } = __require("./classifier/batches.js");
 const { ScanCache } = __require("./storage/scanCache.js");
 const { PluginDatabase } = __require("./storage/db.js");
 const { KugouClient } = __require("./kugou/client.js");
@@ -4552,6 +4647,7 @@ class AiPlaylistSyncService {
 
   async init() {
     await this.db.open();
+    await this.db.pruneExpiredCaches().catch(() => {});
     const settings = await this.db.getSettings();
     this.kugou.updateSettings(settings);
     const sync = await this.configSync.status().catch(() => ({}));
@@ -4691,6 +4787,12 @@ class AiPlaylistSyncService {
    * 5. 按所选模式（cloud / local）运行分类推荐
    */
   async scanAndPreview(onStatus = null, signal = null, { full = false } = {}) {
+    return this.withSyncLock(() => this.buildPreview(onStatus, signal, full));
+  }
+
+  async buildPreview(onStatus, signal, full) {
+    const meter = usageMeter();
+    this.lastScanUsage = meter;
     const settings = await this.db.getSettings();
     this.kugou.updateSettings(settings);
 
@@ -4702,7 +4804,8 @@ class AiPlaylistSyncService {
       await this.readLibrary(settings, { full, signal, report });
 
     const aiMode = settings.classifierMode !== 'local';
-    const llmProfile = aiMode ? await this.getActiveLlmProfile(settings) : null;
+    const llmProfile = aiMode ? { ...await this.getActiveLlmProfile(settings), meter } : null;
+    if (full) await cache.saveAnswers();
     if (aiMode && (diff.toClassify.length || full || llmProfile.apiKey || llmProfile.baseUrl !== DEFAULT_LLM_PROFILE.baseUrl)) {
       await this.completeDescriptions(settings, profiles, llmProfile, report, signal);
     }
@@ -4777,7 +4880,7 @@ class AiPlaylistSyncService {
       });
     }
 
-    if (full || classifyResult.llmUsedCount) await cache.saveAnswers();
+    if (signal?.aborted) throw new DOMException('已停止扫描', 'AbortError');
 
     // 检测 EchoMusic 宿主「刚点红心立刻取消导致本地变灰但云端残留」的残留曲目
     const playlistStore = this.ctx.stores?.playlist;
@@ -4816,6 +4919,7 @@ class AiPlaylistSyncService {
     this.lastSnapshot = {
       scannedAt: Date.now(),
       full,
+      usage: meter,
       cachedPlaylistCount: cache.hits,
       cachedPredictionCount: classifyResult.cachedCount || 0,
       userId,
@@ -4849,7 +4953,7 @@ class AiPlaylistSyncService {
       this.checkPreviewGroups(settings);
       const selected = items.filter((p) => !p.localUnhearted && !p.ignorePermanent && !p.skipped);
       if (!selected.length) throw new Error('没有可重判的曲目');
-      const llmProfile = await this.getActiveLlmProfile(settings);
+      const llmProfile = { ...await this.getActiveLlmProfile(settings), meter: snap.usage };
       await this.completeDescriptions(settings, snap.profiles, llmProfile, null, signal);
       snap.ruleVersion = JSON.stringify(settings.playlistRules || {});
 
@@ -4857,22 +4961,21 @@ class AiPlaylistSyncService {
       const updated = new Set();
       let stopped = false;
       let failure = '';
-      for (let i = 0; i < selected.length; i += limit) {
-        const batch = selected.slice(i, i + limit);
-        onProgress?.(i, selected.length);
-        try {
-          if (signal?.aborted) throw new DOMException('已停止重判', 'AbortError');
+      try {
+        await runBatches(selected, {
+          size: limit, concurrency: settings.llmConcurrency, signal,
+          onProgress: ({ done, total }) => onProgress?.(done, total),
+        }, async (batch) => {
           if (snap !== this.lastSnapshot) throw new Error('预览已更新，请重新选择');
           const result = await this.orchestrator.reclassifySelectedWithLlm({
             items: batch, profiles: snap.profiles, llmProfile, signal,
           });
           for (const key of result.updatedKeys) updated.add(key);
-        } catch (err) {
-          if (err?.name === 'AbortError') stopped = true;
-          else if (!updated.size) throw err;
-          else failure = '后续批次请求失败';
-          break;
-        }
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError') stopped = true;
+        else if (!updated.size) throw err;
+        else failure = '后续批次请求失败';
       }
       if (updated.size) {
         const cache = new ScanCache(this.db, snap.userId);
@@ -5075,7 +5178,8 @@ class AiPlaylistSyncService {
       health.changes = [];
       const chosen = health.candidates.filter((c) => !listId || c.existing.some((p) => p.listId === listId));
       if (!chosen.length) throw new Error('没有符合条件的旧歌');
-      const llmProfile = await this.getActiveLlmProfile(settings);
+      const meter = usageMeter();
+      const llmProfile = { ...await this.getActiveLlmProfile(settings), meter };
       if (!llmProfile?.model || !llmProfile.baseUrl || (!llmProfile.apiKey && llmProfile.baseUrl === DEFAULT_LLM_PROFILE.baseUrl)) {
         throw new Error('请先在设置中配置可用的大模型');
       }
@@ -5083,30 +5187,57 @@ class AiPlaylistSyncService {
       await this.completeDescriptions(settings, health.profiles, llmProfile, null, signal);
       health.rules = JSON.stringify(settings.playlistRules);
       const albums = await this.db.getAlbumCacheMap();
-      const limit = Math.max(1, Math.floor(Number(settings.llmBatchSize)) || 18);
-      let answered = 0;
-      let stopped = false;
-      for (let i = 0; i < chosen.length; i += limit) {
-        onProgress?.(i, chosen.length);
-        const batch = chosen.slice(i, i + limit);
-        const items = batch.map((item) => ({
-          audit: true, track: item.track, trackKey: item.trackKey, feature: extractTrackFeature(item.track, albums),
-          existingPlaylists: item.existing,
-        }));
-        try {
-          if (signal?.aborted) throw new DOMException('已停止复查', 'AbortError');
-          const { results } = await this.llmClient.classifyBatch(llmProfile, items, health.profiles, signal);
-          const result = auditSuggestions(batch, results, health.profiles);
-          answered += result.answered;
-          health.changes.push(...result.changes);
-        } catch (err) {
-          if (err?.name !== 'AbortError' && !i) throw err;
-          stopped = true;
-          break;
+      const cache = new ScanCache(this.db, health.userId, false, 'audit');
+      await cache.loadAnswers();
+      const keys = new Map();
+      const pending = [];
+      const accepted = [];
+      for (const item of chosen) {
+        if (signal?.aborted) throw new DOMException('已停止复查', 'AbortError');
+        const input = {
+          ...item, audit: true, feature: extractTrackFeature(item.track, albums), existingPlaylists: item.existing,
+        };
+        const key = await cache.signature(llmProfile, input, health.profiles).catch(() => null);
+        if (key) keys.set(item.trackKey, key);
+        const saved = cache.answers.get(key);
+        if (saved && saved.trackKey === item.trackKey) {
+          const row = { id: item.trackKey, playlists: saved.playlists, reason: '复用上次已完成的复查结果' };
+          if (auditSuggestions([item], [row], health.profiles).answered) {
+            accepted.push(row);
+            continue;
+          }
         }
+        pending.push(input);
+      }
+      const cachedCount = accepted.length;
+      let stopped = false;
+      try {
+        await runBatches(pending, {
+          size: settings.llmBatchSize, concurrency: settings.llmConcurrency, signal,
+          onProgress: ({ done }) => onProgress?.(cachedCount + done, chosen.length),
+        }, async (batch) => {
+          const { results } = await this.llmClient.classifyBatch(llmProfile, batch, health.profiles, signal);
+          const { valid } = auditSuggestions(batch, results, health.profiles);
+          accepted.push(...valid);
+          for (const row of valid) {
+            const key = keys.get(row.id);
+            if (key) cache.answers.set(key, { key, at: Date.now(), trackKey: row.id, playlists: row.playlists });
+          }
+          if (valid.length) await cache.saveAnswers();
+        });
+      } catch (err) {
+        if (err?.name !== 'AbortError' && !accepted.length) throw err;
+        stopped = true;
+      }
+      // 按原歌曲顺序汇总，重新校验所有目标。完整复查后再次点击会重新请求模型。
+      const { answered, changes } = auditSuggestions(chosen, accepted, health.profiles);
+      health.changes = changes;
+      if (answered === chosen.length) {
+        for (const key of keys.values()) cache.answers.delete(key);
+        await cache.saveAnswers();
       }
       return {
-        answered, total: chosen.length, stopped,
+        answered, total: chosen.length, stopped, cachedCount, usage: meter,
         changes: health.changes.map((p) => ({
           key: p.trackKey, title: p.track.name, from: p.existing.map((x) => x.name),
           add: p.add.map((x) => x.name), remove: p.remove.map((x) => x.name), reason: p.reason,
@@ -5181,7 +5312,101 @@ __exports.AiPlaylistSyncService = AiPlaylistSyncService;
 
 });
 
+__define("./ui/VirtualList.js", (__require, __exports) => {
+// 高度未知的歌单卡片在窄窗口会换行。根据实际高度修正滚动位置，保留当前可见歌曲。
+function rowAt(offsets, y) {
+  let first = 0;
+  let last = offsets.length - 1;
+  while (last - first > 1) {
+    const mid = (first + last) >> 1;
+    if (offsets[mid] <= y) first = mid;
+    else last = mid;
+  }
+  return first;
+}
+
+function createVirtualList(ctx) {
+  const { defineComponent, h, ref, computed } = ctx.vue;
+  return defineComponent({
+    name: 'AiPlaylistPreviewList',
+    props: ['items', 'renderRow', 'kind'],
+    setup(props) {
+      const top = ref(0);
+      const height = ref(640);
+      const revision = ref(0);
+      const sizes = new WeakMap();
+      const offsets = computed(() => {
+        void revision.value;
+        const estimate = props.kind === 'cleanup' ? 48 : 180;
+        const positions = [0];
+        for (const item of props.items) {
+          positions.push(positions[positions.length - 1] + (sizes.get(item) || estimate));
+        }
+        return positions;
+      });
+      let viewport;
+      const measure = new ResizeObserver((entries) => {
+        if (!viewport) return;
+        const before = offsets.value;
+        const y = viewport.scrollTop;
+        const anchor = rowAt(before, y);
+        const atEnd = y > 0 && y + viewport.clientHeight >= viewport.scrollHeight - 1;
+        let changed = false;
+        for (const { target } of entries) {
+          if (target === viewport) {
+            height.value = viewport.clientHeight;
+            continue;
+          }
+          const item = props.items[Number(target.dataset.index)];
+          if (!item || !target.offsetHeight || sizes.get(item) === target.offsetHeight) continue;
+          sizes.set(item, target.offsetHeight);
+          changed = true;
+        }
+        if (!changed) return;
+        revision.value++;
+        const delta = offsets.value[anchor] - before[anchor];
+        Promise.resolve().then(() => {
+          if (!viewport) return;
+          if (atEnd) viewport.scrollTop = viewport.scrollHeight;
+          else if (delta) viewport.scrollTop = y + delta;
+          top.value = viewport.scrollTop;
+        });
+      });
+
+      return () => {
+        const positions = offsets.value;
+        const start = rowAt(positions, top.value - 360);
+        const end = rowAt(positions, top.value + height.value + 360) + 1;
+        const rows = props.items.slice(start, end).map((item, index) => h('div', {
+          key: item.trackKey || item.id,
+          'data-index': start + index,
+          style: { paddingBottom: props.kind === 'cleanup' ? '4px' : '12px' },
+          onVnodeMounted: ({ el }) => measure.observe(el),
+          onVnodeUnmounted: ({ el }) => measure.unobserve(el),
+        }, [props.renderRow(item)]));
+        return h('div', {
+          class: 'aips-virtual', role: 'tabpanel', tabindex: 0,
+          'aria-label': props.kind === 'cleanup' ? '待清理列表' : '待归类列表',
+          onVnodeMounted: ({ el }) => { viewport = el; measure.observe(el); },
+          onVnodeUnmounted: () => { viewport = null; measure.disconnect(); },
+          onScroll: (e) => { top.value = e.currentTarget.scrollTop; },
+        }, [
+          h('div', { style: { height: positions[start] + 'px' } }),
+          ...rows,
+          h('div', { style: { height: (positions[positions.length - 1] - positions[end]) + 'px' } }),
+        ]);
+      };
+    },
+  });
+}
+
+__exports.createVirtualList = createVirtualList;
+
+});
+
 __define("./ui/HealthPanel.js", (__require, __exports) => {
+const { usageLabel } = __require("./classifier/batches.js");
+
 const ISSUES = [
   ['duplicates', '同单重复'], ['missing', '遗漏分类'], ['conflicts', '独占冲突'], ['unliked', '已取消红心'],
 ];
@@ -5275,11 +5500,14 @@ function createHealthPanel(ctx, service, { busy, statusText, resetHome, finish, 
     ];
   };
   const renderResults = () => {
-    const { answered, changes, total, stopped } = result.value;
+    const { answered, changes, total, stopped, cachedCount, usage } = result.value;
+    const usageText = [cachedCount ? '复用 ' + cachedCount + ' 首' : '', usageLabel(usage)].filter(Boolean).join(' · ');
     const count = selected.value.length;
     const sum = (key) => selected.value.reduce((n, row) => n + row[key].length, 0);
     return h('div', { class: 'aips-audit-list' }, [
       h('strong', null, `${stopped ? '复查中断 · ' : ''}有效结果 ${answered} / ${total} 首 · 建议调整 ${changes.length} 首`),
+      usageText ? h('div', { class: 'aips-muted aips-text-xs' }, usageText) : null,
+      answered < total && answered ? h('div', { class: 'aips-muted' }, '继续复查时，24 小时内条件相同的有效结果可直接复用。') : null,
       answered < total ? h('div', { class: 'aips-muted' }, '其余歌曲没有完整结果，保留原归属。') : null,
       ...pager(changes, auditPage, (row) => h('label', { class: 'aips-health-row aips-pick', key: row.key }, [
         h('input', {
@@ -5336,7 +5564,7 @@ function createHealthPanel(ctx, service, { busy, statusText, resetHome, finish, 
             h('option', { value: '' }, '全部已分类歌曲'),
             ...scopes.map((s) => h('option', { value: s.listId }, s.name + ' · ' + s.count + ' 首')),
           ]),
-          button(`AI 复查 ${n} 首`, audit, !n, true),
+          button(result.value?.answered && result.value.answered < n ? '继续复查' : `AI 复查 ${n} 首`, audit, !n, true),
         ]),
         h('span', { class: 'aips-muted aips-text-xs' }, '点击后会向所选模型发送曲目信息和歌单资料，可能消耗额度。每首会复查所有归属，只应用你勾选并确认的建议。'),
       ]),
@@ -5549,6 +5777,8 @@ __exports.createRunDetails = createRunDetails;
 
 __define("./ui/MainPage.js", (__require, __exports) => {
 const { DIMENSION_LABELS } = __require("./constants.js");
+const { usageLabel } = __require("./classifier/batches.js");
+const { createVirtualList } = __require("./ui/VirtualList.js");
 const { createHealthPanel } = __require("./ui/HealthPanel.js");
 const { createRunDetails, groupByTrack } = __require("./ui/RunDetails.js");
 
@@ -5578,6 +5808,7 @@ function sourceBadgeLabel(source) {
 
 function createMainPage(ctx, service, { openSettings }) {
   const { defineComponent, ref, computed, onMounted, h } = ctx.vue;
+  const VirtualList = createVirtualList(ctx);
   const RunDetails = createRunDetails(ctx, service.db);
 
   return defineComponent({
@@ -5587,6 +5818,10 @@ function createMainPage(ctx, service, { openSettings }) {
       const viewMode = ref('home'); // 'home' | 'history'
 
       const busy = ref(false);
+      const scanning = ref(false);
+      const stopping = ref(false);
+      const canResume = ref(false);
+      let scanController;
       const statusText = ref('');
       const currentMode = ref('cloud');
       const snapshot = ref(null);
@@ -5611,6 +5846,8 @@ function createMainPage(ctx, service, { openSettings }) {
       const rejudging = ref(false);
       let rejudgeController;
       const canRejudge = (item) => !item.localUnhearted && !item.skipped && !item.ignorePermanent;
+      const failedTracks = computed(() => (snapshot.value?.predictions || [])
+        .filter((p) => p.requestFailed && !p.manuallyEdited && canRejudge(p)));
       const pendingReview = computed(() => (snapshot.value?.predictions || []).filter((p) => p.needsReview));
       const targetTab = ref('');
       const songQuery = ref('');
@@ -5704,6 +5941,10 @@ function createMainPage(ctx, service, { openSettings }) {
         if (busy.value) return;
         busy.value = true;
         health.reset();
+        scanning.value = true;
+        stopping.value = false;
+        canResume.value = false;
+        scanController = new AbortController();
         reviewOnly.value = false;
         targetTab.value = '';
         songQuery.value = '';
@@ -5715,8 +5956,8 @@ function createMainPage(ctx, service, { openSettings }) {
           const s = await service.db.getSettings();
           currentMode.value = s.classifierMode || 'cloud';
           const res = await service.scanAndPreview((msg) => {
-            statusText.value = msg;
-          }, null, { full });
+            if (!stopping.value) statusText.value = msg;
+          }, scanController.signal, { full });
           snapshot.value = res;
           if (res.diff.allRemovals.length === 0 && res.predictions.length === 0) {
             previewOpen.value = false;
@@ -5731,8 +5972,14 @@ function createMainPage(ctx, service, { openSettings }) {
             previewSubTab.value = res.predictions.length > 0 ? 'classify' : 'cleanup';
           }
         } catch (err) {
-          ctx.toast.danger(`扫描失败：${err?.message || String(err)}`);
+          if (err?.name === 'AbortError') {
+            canResume.value = true;
+            ctx.toast.info('已停止扫描，未修改歌单');
+          } else ctx.toast.danger(`扫描失败：${err?.message || String(err)}`);
         } finally {
+          scanning.value = false;
+          stopping.value = false;
+          scanController = null;
           busy.value = false;
           statusText.value = '';
         }
@@ -5863,6 +6110,7 @@ function createMainPage(ctx, service, { openSettings }) {
           previewOpen.value = false;
           organizeReport.value = null;
           snapshot.value = null;
+          canResume.value = false;
           picked.value.clear();
         },
       });
@@ -5922,6 +6170,14 @@ function createMainPage(ctx, service, { openSettings }) {
       const renderHomeView = () => {
         const lastRun = latestRun.value;
         const rep = organizeReport.value;
+        const snap = snapshot.value;
+        const hasPreview = previewOpen.value || rep?.status === 'noop';
+        const activity = [
+          canResume.value ? '继续扫描可复用 24 小时内条件相同的有效推荐' : '',
+          hasPreview && (snap?.cachedPlaylistCount || snap?.cachedPredictionCount)
+            ? `本次复用 ${snap.cachedPlaylistCount} 张歌单 · ${snap.cachedPredictionCount} 首 AI 推荐` : '',
+          usageLabel(canResume.value ? service.lastScanUsage : hasPreview ? snap?.usage : null),
+        ].filter(Boolean).join(' · ');
 
         return h('div', { class: 'aips-home-wrap' }, [
           // 核心一键操作卡片
@@ -5937,10 +6193,15 @@ function createMainPage(ctx, service, { openSettings }) {
                 'button',
                 {
                   class: 'aips-btn aips-btn-primary aips-btn-hero',
-                  disabled: busy.value,
-                  onClick: () => handleScanPreview(false),
+                  disabled: stopping.value || (busy.value && !scanning.value),
+                  onClick: () => {
+                    if (!scanning.value) return handleScanPreview(false);
+                    stopping.value = true;
+                    statusText.value = '正在停止扫描…';
+                    scanController?.abort();
+                  },
                 },
-                busy.value && !health.checking.value && !previewOpen.value ? '处理中…' : '一键整理歌单'
+                stopping.value ? '正在停止…' : scanning.value ? '停止扫描' : canResume.value ? '继续扫描' : '一键整理歌单'
               ),
               h('button', {
                 class: 'aips-btn aips-btn-hero-sub', disabled: busy.value,
@@ -5952,11 +6213,7 @@ function createMainPage(ctx, service, { openSettings }) {
                 onClick: health.checking.value ? health.stop : health.start,
               }, health.checking.value ? '停止检查' : '歌单体检'),
             ]),
-            !busy.value && (previewOpen.value || rep?.status === 'noop') &&
-              (snapshot.value?.cachedPlaylistCount || snapshot.value?.cachedPredictionCount)
-              ? h('div', { class: 'aips-text-xs aips-muted aips-mt-12' },
-                  `本次复用 ${snapshot.value.cachedPlaylistCount} 张歌单 · ${snapshot.value.cachedPredictionCount} 首 AI 推荐`)
-              : null,
+            !busy.value && activity ? h('div', { class: 'aips-text-xs aips-muted aips-mt-12' }, activity) : null,
             statusText.value
               ? h('div', { class: 'aips-status-line aips-mt-12' }, statusText.value)
               : lastRun && !rep
@@ -6098,6 +6355,17 @@ function createMainPage(ctx, service, { openSettings }) {
         ]);
       };
 
+      const renderRows = (items, kind, renderRow) => {
+        if (items.length <= 60 || typeof ResizeObserver === 'undefined') {
+          return h('div', {
+            class: 'aips-stack', role: 'tabpanel', style: kind === 'cleanup' ? 'gap: 4px;' : null,
+          }, items.map(renderRow));
+        }
+        // 切换选项卡或筛选词时从列表顶部开始，手动编辑或勾选时保持滚动位置。
+        const key = JSON.stringify([kind, targetTab.value, songQuery.value, reviewOnly.value]);
+        return h(VirtualList, { key, items, kind, renderRow });
+      };
+
       const renderSimplePreview = () => {
         const snap = snapshot.value;
         const enabledProfiles = snap.profiles.filter((p) => p.enabled !== false);
@@ -6149,7 +6417,16 @@ function createMainPage(ctx, service, { openSettings }) {
           snap.diff.circuitBreaker.tripped
             ? h('div', { class: 'aips-alert aips-alert-danger aips-mb-8' }, `⚠️ ${snap.diff.circuitBreaker.reason}`)
             : null,
-          ...(snap.warnings || []).map((w) => h('div', { class: 'aips-alert aips-alert-warn aips-mb-8' }, `ℹ️ ${w}`)),
+          snap.warnings?.length ? h('div', { class: 'aips-alert aips-alert-warn aips-mb-8' }, [
+            h('details', null, [
+              h('summary', null, `扫描时有 ${snap.warnings.length} 条分类提示`),
+              ...snap.warnings.map((w) => h('div', { class: 'aips-mt-6' }, w)),
+            ]),
+            failedTracks.value.length ? h('button', {
+              class: 'aips-btn aips-btn-sm aips-mt-6', disabled: busy.value,
+              onClick: () => handleRejudge(failedTracks.value),
+            }, `重试全部失败项（${failedTracks.value.length}）`) : null,
+          ]) : null,
 
           previewSubTab.value === 'classify' && snap.predictions.length ? renderReviewBar() : null,
           previewSubTab.value === 'classify'
@@ -6157,10 +6434,7 @@ function createMainPage(ctx, service, { openSettings }) {
               ? h('p', { class: 'aips-muted aips-text-sm', role: 'tabpanel' },
                   targetTab.value || songQuery.value.trim() ? '当前条件下没有匹配的歌曲。' :
                     reviewOnly.value ? '没有待确认的歌曲。' : '没有待归类的新增红心歌曲。')
-              : h(
-                  'div',
-                  { class: 'aips-stack', role: 'tabpanel' },
-                  visibleTracks.value.map((item) => {
+              : renderRows(visibleTracks.value, 'classify', (item) => {
                     const f = item.feature;
                     return h(
                       'div',
@@ -6275,13 +6549,9 @@ function createMainPage(ctx, service, { openSettings }) {
                       ]
                     );
                   })
-                )
             : snap.diff.allRemovals.length === 0
               ? h('p', { class: 'aips-muted aips-text-sm' }, '没有需要清理的曲目。')
-              : h(
-                  'div',
-                  { class: 'aips-stack', style: 'gap: 4px;' },
-                  snap.diff.allRemovals.map((rm) =>
+              : renderRows(snap.diff.allRemovals, 'cleanup', (rm) =>
                     h('label', { class: 'aips-inline-row aips-check-row', key: rm.id }, [
                       h('div', { class: 'aips-row-gap' }, [
                         h('input', {
@@ -6295,8 +6565,7 @@ function createMainPage(ctx, service, { openSettings }) {
                       ]),
                       h('span', { class: 'aips-text-xs aips-muted' }, rm.reasonText),
                     ])
-                  )
-                ),
+                  ),
         ]);
       };
 
@@ -6701,6 +6970,7 @@ __exports.createCloudSync = createCloudSync;
 
 __define("./ui/SettingsPanel.js", (__require, __exports) => {
 const { DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, PLAYLIST_GROUPS } = __require("./constants.js");
+const { concurrencyLimit } = __require("./classifier/batches.js");
 const { splitArtistAndTitle } = __require("./classifier/features.js");
 const { createCloudSync } = __require("./ui/CloudSync.js");
 
@@ -6762,6 +7032,7 @@ function createSettingsPanel(ctx, service) {
       const savedOptions = ref('');
       const options = () => ({
         classifierMode: settings.classifierMode,
+        llmConcurrency: concurrencyLimit(settings.llmConcurrency),
         playlistGroups: { ...settings.playlistGroups },
         playlistRules: JSON.parse(JSON.stringify(settings.playlistRules)),
         activeLlmProfileId: settings.activeLlmProfileId,
@@ -7082,6 +7353,14 @@ function createSettingsPanel(ctx, service) {
                 ...filteredModels.value.map((m) => h('option', { value: m }, m)),
               ]),
             ]) : null,
+          ]),
+          h('label', { class: 'aips-field' }, [
+            'AI 并发请求数',
+            h('select', {
+              class: 'aips-input', 'aria-label': 'AI 并发请求数', value: String(concurrencyLimit(settings.llmConcurrency)),
+              onChange: (e) => { settings.llmConcurrency = concurrencyLimit(e.target.value); },
+            }, [1, 2, 3, 4].map((n) => h('option', { value: String(n) }, n === 1 ? '1（默认）' : String(n)))),
+            h('span', { class: 'aips-muted aips-text-xs' }, '仅在本机生效。提高并发可加快多批次分类，遇到限流时请调低。'),
           ]),
           h('div', { class: 'aips-connection-test' }, [
             button(testing.value ? '测试中…' : '测试连接', testConnection),

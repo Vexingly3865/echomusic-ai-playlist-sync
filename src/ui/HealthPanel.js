@@ -1,3 +1,5 @@
+import { usageLabel } from '../classifier/batches.js';
+
 const ISSUES = [
   ['duplicates', '同单重复'], ['missing', '遗漏分类'], ['conflicts', '独占冲突'], ['unliked', '已取消红心'],
 ];
@@ -91,11 +93,14 @@ export function createHealthPanel(ctx, service, { busy, statusText, resetHome, f
     ];
   };
   const renderResults = () => {
-    const { answered, changes, total, stopped } = result.value;
+    const { answered, changes, total, stopped, cachedCount, usage } = result.value;
+    const usageText = [cachedCount ? '复用 ' + cachedCount + ' 首' : '', usageLabel(usage)].filter(Boolean).join(' · ');
     const count = selected.value.length;
     const sum = (key) => selected.value.reduce((n, row) => n + row[key].length, 0);
     return h('div', { class: 'aips-audit-list' }, [
       h('strong', null, `${stopped ? '复查中断 · ' : ''}有效结果 ${answered} / ${total} 首 · 建议调整 ${changes.length} 首`),
+      usageText ? h('div', { class: 'aips-muted aips-text-xs' }, usageText) : null,
+      answered < total && answered ? h('div', { class: 'aips-muted' }, '继续复查时，24 小时内条件相同的有效结果可直接复用。') : null,
       answered < total ? h('div', { class: 'aips-muted' }, '其余歌曲没有完整结果，保留原归属。') : null,
       ...pager(changes, auditPage, (row) => h('label', { class: 'aips-health-row aips-pick', key: row.key }, [
         h('input', {
@@ -152,7 +157,7 @@ export function createHealthPanel(ctx, service, { busy, statusText, resetHome, f
             h('option', { value: '' }, '全部已分类歌曲'),
             ...scopes.map((s) => h('option', { value: s.listId }, s.name + ' · ' + s.count + ' 首')),
           ]),
-          button(`AI 复查 ${n} 首`, audit, !n, true),
+          button(result.value?.answered && result.value.answered < n ? '继续复查' : `AI 复查 ${n} 首`, audit, !n, true),
         ]),
         h('span', { class: 'aips-muted aips-text-xs' }, '点击后会向所选模型发送曲目信息和歌单资料，可能消耗额度。每首会复查所有归属，只应用你勾选并确认的建议。'),
       ]),

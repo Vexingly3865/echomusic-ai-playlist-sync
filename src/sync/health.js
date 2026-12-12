@@ -65,7 +65,7 @@ export function auditSuggestions(items, results, profiles) {
   const byId = new Map();
   for (const result of results) byId.set(result.id, byId.has(result.id) ? null : result);
   const changes = [];
-  let answered = 0;
+  const valid = [];
   for (const item of items) {
     const hit = byId.get(item.trackKey);
     if (!hit?.playlists?.length) continue;
@@ -75,7 +75,7 @@ export function auditSuggestions(items, results, profiles) {
     const targets = [...new Set(resolved.map(([p]) => p.listId))];
     const checked = enforcePlaylistConstraints(targets, profiles);
     if (!checked.valid || targets.length !== checked.listIds.length) continue;
-    answered++;
+    valid.push({ id: item.trackKey, playlists: targets, reason: hit.reason });
     const existing = new Set(item.existing.map((p) => p.listId));
     const add = profiles.filter((p) => targets.includes(p.listId) && !existing.has(p.listId));
     const remove = item.existing.filter((p) => !targets.includes(p.listId));
@@ -85,7 +85,7 @@ export function auditSuggestions(items, results, profiles) {
       reason: hit.reason || '模型建议调整分类',
     });
   }
-  return { answered, changes };
+  return { answered: valid.length, changes, valid };
 }
 
 function membership(rows) {

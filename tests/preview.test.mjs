@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createVirtualList } from '../src/ui/VirtualList.js';
 import { createMainPage } from '../src/ui/MainPage.js';
 import { mount, nodes, text } from './ui-fixture.mjs';
 
@@ -48,4 +49,83 @@ test('歌单选项卡按新目标计数，搜索和待确认可以叠加，勾�
   click('全部 1');
   assert.match(text(render()), /Rain/);
   assert.equal(confirm(), original);
+});
+
+test('停止扫描后可继续，重试只请求失败且未手动调整、未跳过的歌曲', async () => {
+  const predictions = ['失败', '已跳过', '已调整', '未回答', '成功'].map((title, i) => ({
+    feature: { title, artistText: '歌手', versionTags: [] }, trackKey: 'song' + i, track: { name: title },
+    selectedListIds: ['2'], existingPlaylists: [], requestFailed: i < 3, skipped: i === 1, manuallyEdited: i === 2,
+  }));
+  const requested = [];
+  let attempts = 0;
+  const service = {
+    db: { getSettings: async () => ({}), getSyncRuns: async () => [] },
+    scanAndPreview: async (_report, signal, { full }) => {
+      if (!attempts++) {
+        assert.equal(full, true);
+        await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+        throw new DOMException('已取消', 'AbortError');
+      }
+      assert.equal(full, false);
+      return {
+        profiles: [{ name: '【AI】工作', listId: '2' }], predictions, warnings: ['请求失败'],
+        diff: { circuitBreaker: {}, allRemovals: [] }, usage: { calls: 2, reported: 1, tokens: 55 },
+      };
+    },
+    reclassifyItemsWithLlm: async (items) => {
+      const updatedKeys = items.map((item) => item.trackKey);
+      requested.push(...updatedKeys);
+      for (const item of items) item.requestFailed = false;
+      return { updated: items.length, updatedKeys };
+    },
+  };
+  const toast = { success() {}, info() {}, danger: (msg) => assert.fail(msg) };
+  const { render, mounted } = mount((vue) => createMainPage({ vue, toast }, service, {}).setup());
+  await mounted();
+  const click = (prefix) => nodes(render()).find((n) => n.tag === 'button' && text(n).startsWith(prefix)).props.onClick();
+  const first = click('完整扫描');
+  await Promise.resolve();
+  click('停止扫描');
+  await first;
+  assert.match(text(render()), /24 小时/);
+  await click('继续扫描');
+  assert.match(text(render()), /模型请求 2 次 · 55 Token/);
+  await click('重试全部失败项（1）');
+  assert.deepEqual(requested, ['song0']);
+  assert.doesNotMatch(text(render()), /重试全部失败项/);
+});
+
+test('长列表只渲染当前窗口附近的曲目，动态行高变化后仍能到达末尾并释放观察器', async (t) => {
+  const original = globalThis.ResizeObserver;
+  t.after(() => {
+    if (original) globalThis.ResizeObserver = original;
+    else delete globalThis.ResizeObserver;
+  });
+  let change;
+  let disconnected = false;
+  globalThis.ResizeObserver = class {
+    constructor(callback) { change = callback; }
+    observe() {}
+    disconnect() { disconnected = true; }
+  };
+  const items = Array.from({ length: 1500 }, (_, i) => ({ trackKey: 'song' + i }));
+  const { render } = mount((vue) => createVirtualList({ vue }).setup({
+    items, kind: 'classify', renderRow: (item) => item.trackKey,
+  }));
+  const viewport = { scrollTop: 0, clientHeight: 480, scrollHeight: 180 * items.length };
+  render().props.onVnodeMounted({ el: viewport });
+  change([{ target: viewport }, { target: { dataset: { index: '0' }, offsetHeight: 260 } }]);
+  await Promise.resolve();
+  const scroll = (offset) => {
+    viewport.scrollTop = offset;
+    render().props.onScroll({ currentTarget: viewport });
+    const entries = render().children.slice(1, -1);
+    assert.ok(entries.length > 1 && entries.length < 12);
+    return entries.map((node) => node.props.key);
+  };
+  assert.equal(scroll(0)[0], 'song0');
+  assert.ok(scroll(135000).includes('song750'));
+  assert.equal(scroll(viewport.scrollHeight + 80 - viewport.clientHeight).at(-1), 'song1499');
+  render().props.onVnodeUnmounted();
+  assert.ok(disconnected);
 });

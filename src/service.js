@@ -1,4 +1,5 @@
 import { DEFAULT_LLM_PROFILE } from './constants.js';
+import { runBatches, usageMeter } from './classifier/batches.js';
 import { ScanCache } from './storage/scanCache.js';
 import { PluginDatabase } from './storage/db.js';
 import { KugouClient } from './kugou/client.js';
@@ -26,6 +27,7 @@ export class AiPlaylistSyncService {
 
   async init() {
     await this.db.open();
+    await this.db.pruneExpiredCaches().catch(() => {});
     const settings = await this.db.getSettings();
     this.kugou.updateSettings(settings);
     const sync = await this.configSync.status().catch(() => ({}));
@@ -165,6 +167,12 @@ export class AiPlaylistSyncService {
    * 5. 按所选模式（cloud / local）运行分类推荐
    */
   async scanAndPreview(onStatus = null, signal = null, { full = false } = {}) {
+    return this.withSyncLock(() => this.buildPreview(onStatus, signal, full));
+  }
+
+  async buildPreview(onStatus, signal, full) {
+    const meter = usageMeter();
+    this.lastScanUsage = meter;
     const settings = await this.db.getSettings();
     this.kugou.updateSettings(settings);
 
@@ -176,7 +184,8 @@ export class AiPlaylistSyncService {
       await this.readLibrary(settings, { full, signal, report });
 
     const aiMode = settings.classifierMode !== 'local';
-    const llmProfile = aiMode ? await this.getActiveLlmProfile(settings) : null;
+    const llmProfile = aiMode ? { ...await this.getActiveLlmProfile(settings), meter } : null;
+    if (full) await cache.saveAnswers();
     if (aiMode && (diff.toClassify.length || full || llmProfile.apiKey || llmProfile.baseUrl !== DEFAULT_LLM_PROFILE.baseUrl)) {
       await this.completeDescriptions(settings, profiles, llmProfile, report, signal);
     }
@@ -251,7 +260,7 @@ export class AiPlaylistSyncService {
       });
     }
 
-    if (full || classifyResult.llmUsedCount) await cache.saveAnswers();
+    if (signal?.aborted) throw new DOMException('已停止扫描', 'AbortError');
 
     // 检测 EchoMusic 宿主「刚点红心立刻取消导致本地变灰但云端残留」的残留曲目
     const playlistStore = this.ctx.stores?.playlist;
@@ -290,6 +299,7 @@ export class AiPlaylistSyncService {
     this.lastSnapshot = {
       scannedAt: Date.now(),
       full,
+      usage: meter,
       cachedPlaylistCount: cache.hits,
       cachedPredictionCount: classifyResult.cachedCount || 0,
       userId,
@@ -323,7 +333,7 @@ export class AiPlaylistSyncService {
       this.checkPreviewGroups(settings);
       const selected = items.filter((p) => !p.localUnhearted && !p.ignorePermanent && !p.skipped);
       if (!selected.length) throw new Error('没有可重判的曲目');
-      const llmProfile = await this.getActiveLlmProfile(settings);
+      const llmProfile = { ...await this.getActiveLlmProfile(settings), meter: snap.usage };
       await this.completeDescriptions(settings, snap.profiles, llmProfile, null, signal);
       snap.ruleVersion = JSON.stringify(settings.playlistRules || {});
 
@@ -331,22 +341,21 @@ export class AiPlaylistSyncService {
       const updated = new Set();
       let stopped = false;
       let failure = '';
-      for (let i = 0; i < selected.length; i += limit) {
-        const batch = selected.slice(i, i + limit);
-        onProgress?.(i, selected.length);
-        try {
-          if (signal?.aborted) throw new DOMException('已停止重判', 'AbortError');
+      try {
+        await runBatches(selected, {
+          size: limit, concurrency: settings.llmConcurrency, signal,
+          onProgress: ({ done, total }) => onProgress?.(done, total),
+        }, async (batch) => {
           if (snap !== this.lastSnapshot) throw new Error('预览已更新，请重新选择');
           const result = await this.orchestrator.reclassifySelectedWithLlm({
             items: batch, profiles: snap.profiles, llmProfile, signal,
           });
           for (const key of result.updatedKeys) updated.add(key);
-        } catch (err) {
-          if (err?.name === 'AbortError') stopped = true;
-          else if (!updated.size) throw err;
-          else failure = '后续批次请求失败';
-          break;
-        }
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError') stopped = true;
+        else if (!updated.size) throw err;
+        else failure = '后续批次请求失败';
       }
       if (updated.size) {
         const cache = new ScanCache(this.db, snap.userId);
@@ -549,7 +558,8 @@ export class AiPlaylistSyncService {
       health.changes = [];
       const chosen = health.candidates.filter((c) => !listId || c.existing.some((p) => p.listId === listId));
       if (!chosen.length) throw new Error('没有符合条件的旧歌');
-      const llmProfile = await this.getActiveLlmProfile(settings);
+      const meter = usageMeter();
+      const llmProfile = { ...await this.getActiveLlmProfile(settings), meter };
       if (!llmProfile?.model || !llmProfile.baseUrl || (!llmProfile.apiKey && llmProfile.baseUrl === DEFAULT_LLM_PROFILE.baseUrl)) {
         throw new Error('请先在设置中配置可用的大模型');
       }
@@ -557,30 +567,57 @@ export class AiPlaylistSyncService {
       await this.completeDescriptions(settings, health.profiles, llmProfile, null, signal);
       health.rules = JSON.stringify(settings.playlistRules);
       const albums = await this.db.getAlbumCacheMap();
-      const limit = Math.max(1, Math.floor(Number(settings.llmBatchSize)) || 18);
-      let answered = 0;
-      let stopped = false;
-      for (let i = 0; i < chosen.length; i += limit) {
-        onProgress?.(i, chosen.length);
-        const batch = chosen.slice(i, i + limit);
-        const items = batch.map((item) => ({
-          audit: true, track: item.track, trackKey: item.trackKey, feature: extractTrackFeature(item.track, albums),
-          existingPlaylists: item.existing,
-        }));
-        try {
-          if (signal?.aborted) throw new DOMException('已停止复查', 'AbortError');
-          const { results } = await this.llmClient.classifyBatch(llmProfile, items, health.profiles, signal);
-          const result = auditSuggestions(batch, results, health.profiles);
-          answered += result.answered;
-          health.changes.push(...result.changes);
-        } catch (err) {
-          if (err?.name !== 'AbortError' && !i) throw err;
-          stopped = true;
-          break;
+      const cache = new ScanCache(this.db, health.userId, false, 'audit');
+      await cache.loadAnswers();
+      const keys = new Map();
+      const pending = [];
+      const accepted = [];
+      for (const item of chosen) {
+        if (signal?.aborted) throw new DOMException('已停止复查', 'AbortError');
+        const input = {
+          ...item, audit: true, feature: extractTrackFeature(item.track, albums), existingPlaylists: item.existing,
+        };
+        const key = await cache.signature(llmProfile, input, health.profiles).catch(() => null);
+        if (key) keys.set(item.trackKey, key);
+        const saved = cache.answers.get(key);
+        if (saved && saved.trackKey === item.trackKey) {
+          const row = { id: item.trackKey, playlists: saved.playlists, reason: '复用上次已完成的复查结果' };
+          if (auditSuggestions([item], [row], health.profiles).answered) {
+            accepted.push(row);
+            continue;
+          }
         }
+        pending.push(input);
+      }
+      const cachedCount = accepted.length;
+      let stopped = false;
+      try {
+        await runBatches(pending, {
+          size: settings.llmBatchSize, concurrency: settings.llmConcurrency, signal,
+          onProgress: ({ done }) => onProgress?.(cachedCount + done, chosen.length),
+        }, async (batch) => {
+          const { results } = await this.llmClient.classifyBatch(llmProfile, batch, health.profiles, signal);
+          const { valid } = auditSuggestions(batch, results, health.profiles);
+          accepted.push(...valid);
+          for (const row of valid) {
+            const key = keys.get(row.id);
+            if (key) cache.answers.set(key, { key, at: Date.now(), trackKey: row.id, playlists: row.playlists });
+          }
+          if (valid.length) await cache.saveAnswers();
+        });
+      } catch (err) {
+        if (err?.name !== 'AbortError' && !accepted.length) throw err;
+        stopped = true;
+      }
+      // 按原歌曲顺序汇总，重新校验所有目标。完整复查后再次点击会重新请求模型。
+      const { answered, changes } = auditSuggestions(chosen, accepted, health.profiles);
+      health.changes = changes;
+      if (answered === chosen.length) {
+        for (const key of keys.values()) cache.answers.delete(key);
+        await cache.saveAnswers();
       }
       return {
-        answered, total: chosen.length, stopped,
+        answered, total: chosen.length, stopped, cachedCount, usage: meter,
         changes: health.changes.map((p) => ({
           key: p.trackKey, title: p.track.name, from: p.existing.map((x) => x.name),
           add: p.add.map((x) => x.name), remove: p.remove.map((x) => x.name), reason: p.reason,

@@ -13,6 +13,7 @@ export const DEFAULT_SETTINGS = {
   throttleMaxMs: 600,
   localThreshold: 0.42,
   llmBatchSize: 18,
+  llmConcurrency: 1,
   fewShotPerTrack: 4,
   fetchAlbumIntro: true,
   fetchLyrics: false,

@@ -1,4 +1,6 @@
 import { DIMENSION_LABELS } from '../constants.js';
+import { usageLabel } from '../classifier/batches.js';
+import { createVirtualList } from './VirtualList.js';
 import { createHealthPanel } from './HealthPanel.js';
 import { createRunDetails, groupByTrack } from './RunDetails.js';
 
@@ -28,6 +30,7 @@ function sourceBadgeLabel(source) {
 
 export function createMainPage(ctx, service, { openSettings }) {
   const { defineComponent, ref, computed, onMounted, h } = ctx.vue;
+  const VirtualList = createVirtualList(ctx);
   const RunDetails = createRunDetails(ctx, service.db);
 
   return defineComponent({
@@ -37,6 +40,10 @@ export function createMainPage(ctx, service, { openSettings }) {
       const viewMode = ref('home'); // 'home' | 'history'
 
       const busy = ref(false);
+      const scanning = ref(false);
+      const stopping = ref(false);
+      const canResume = ref(false);
+      let scanController;
       const statusText = ref('');
       const currentMode = ref('cloud');
       const snapshot = ref(null);
@@ -61,6 +68,8 @@ export function createMainPage(ctx, service, { openSettings }) {
       const rejudging = ref(false);
       let rejudgeController;
       const canRejudge = (item) => !item.localUnhearted && !item.skipped && !item.ignorePermanent;
+      const failedTracks = computed(() => (snapshot.value?.predictions || [])
+        .filter((p) => p.requestFailed && !p.manuallyEdited && canRejudge(p)));
       const pendingReview = computed(() => (snapshot.value?.predictions || []).filter((p) => p.needsReview));
       const targetTab = ref('');
       const songQuery = ref('');
@@ -154,6 +163,10 @@ export function createMainPage(ctx, service, { openSettings }) {
         if (busy.value) return;
         busy.value = true;
         health.reset();
+        scanning.value = true;
+        stopping.value = false;
+        canResume.value = false;
+        scanController = new AbortController();
         reviewOnly.value = false;
         targetTab.value = '';
         songQuery.value = '';
@@ -165,8 +178,8 @@ export function createMainPage(ctx, service, { openSettings }) {
           const s = await service.db.getSettings();
           currentMode.value = s.classifierMode || 'cloud';
           const res = await service.scanAndPreview((msg) => {
-            statusText.value = msg;
-          }, null, { full });
+            if (!stopping.value) statusText.value = msg;
+          }, scanController.signal, { full });
           snapshot.value = res;
           if (res.diff.allRemovals.length === 0 && res.predictions.length === 0) {
             previewOpen.value = false;
@@ -181,8 +194,14 @@ export function createMainPage(ctx, service, { openSettings }) {
             previewSubTab.value = res.predictions.length > 0 ? 'classify' : 'cleanup';
           }
         } catch (err) {
-          ctx.toast.danger(`扫描失败：${err?.message || String(err)}`);
+          if (err?.name === 'AbortError') {
+            canResume.value = true;
+            ctx.toast.info('已停止扫描，未修改歌单');
+          } else ctx.toast.danger(`扫描失败：${err?.message || String(err)}`);
         } finally {
+          scanning.value = false;
+          stopping.value = false;
+          scanController = null;
           busy.value = false;
           statusText.value = '';
         }
@@ -313,6 +332,7 @@ export function createMainPage(ctx, service, { openSettings }) {
           previewOpen.value = false;
           organizeReport.value = null;
           snapshot.value = null;
+          canResume.value = false;
           picked.value.clear();
         },
       });
@@ -372,6 +392,14 @@ export function createMainPage(ctx, service, { openSettings }) {
       const renderHomeView = () => {
         const lastRun = latestRun.value;
         const rep = organizeReport.value;
+        const snap = snapshot.value;
+        const hasPreview = previewOpen.value || rep?.status === 'noop';
+        const activity = [
+          canResume.value ? '继续扫描可复用 24 小时内条件相同的有效推荐' : '',
+          hasPreview && (snap?.cachedPlaylistCount || snap?.cachedPredictionCount)
+            ? `本次复用 ${snap.cachedPlaylistCount} 张歌单 · ${snap.cachedPredictionCount} 首 AI 推荐` : '',
+          usageLabel(canResume.value ? service.lastScanUsage : hasPreview ? snap?.usage : null),
+        ].filter(Boolean).join(' · ');
 
         return h('div', { class: 'aips-home-wrap' }, [
           // 核心一键操作卡片
@@ -387,10 +415,15 @@ export function createMainPage(ctx, service, { openSettings }) {
                 'button',
                 {
                   class: 'aips-btn aips-btn-primary aips-btn-hero',
-                  disabled: busy.value,
-                  onClick: () => handleScanPreview(false),
+                  disabled: stopping.value || (busy.value && !scanning.value),
+                  onClick: () => {
+                    if (!scanning.value) return handleScanPreview(false);
+                    stopping.value = true;
+                    statusText.value = '正在停止扫描…';
+                    scanController?.abort();
+                  },
                 },
-                busy.value && !health.checking.value && !previewOpen.value ? '处理中…' : '一键整理歌单'
+                stopping.value ? '正在停止…' : scanning.value ? '停止扫描' : canResume.value ? '继续扫描' : '一键整理歌单'
               ),
               h('button', {
                 class: 'aips-btn aips-btn-hero-sub', disabled: busy.value,
@@ -402,11 +435,7 @@ export function createMainPage(ctx, service, { openSettings }) {
                 onClick: health.checking.value ? health.stop : health.start,
               }, health.checking.value ? '停止检查' : '歌单体检'),
             ]),
-            !busy.value && (previewOpen.value || rep?.status === 'noop') &&
-              (snapshot.value?.cachedPlaylistCount || snapshot.value?.cachedPredictionCount)
-              ? h('div', { class: 'aips-text-xs aips-muted aips-mt-12' },
-                  `本次复用 ${snapshot.value.cachedPlaylistCount} 张歌单 · ${snapshot.value.cachedPredictionCount} 首 AI 推荐`)
-              : null,
+            !busy.value && activity ? h('div', { class: 'aips-text-xs aips-muted aips-mt-12' }, activity) : null,
             statusText.value
               ? h('div', { class: 'aips-status-line aips-mt-12' }, statusText.value)
               : lastRun && !rep
@@ -548,6 +577,17 @@ export function createMainPage(ctx, service, { openSettings }) {
         ]);
       };
 
+      const renderRows = (items, kind, renderRow) => {
+        if (items.length <= 60 || typeof ResizeObserver === 'undefined') {
+          return h('div', {
+            class: 'aips-stack', role: 'tabpanel', style: kind === 'cleanup' ? 'gap: 4px;' : null,
+          }, items.map(renderRow));
+        }
+        // 切换选项卡或筛选词时从列表顶部开始，手动编辑或勾选时保持滚动位置。
+        const key = JSON.stringify([kind, targetTab.value, songQuery.value, reviewOnly.value]);
+        return h(VirtualList, { key, items, kind, renderRow });
+      };
+
       const renderSimplePreview = () => {
         const snap = snapshot.value;
         const enabledProfiles = snap.profiles.filter((p) => p.enabled !== false);
@@ -599,7 +639,16 @@ export function createMainPage(ctx, service, { openSettings }) {
           snap.diff.circuitBreaker.tripped
             ? h('div', { class: 'aips-alert aips-alert-danger aips-mb-8' }, `⚠️ ${snap.diff.circuitBreaker.reason}`)
             : null,
-          ...(snap.warnings || []).map((w) => h('div', { class: 'aips-alert aips-alert-warn aips-mb-8' }, `ℹ️ ${w}`)),
+          snap.warnings?.length ? h('div', { class: 'aips-alert aips-alert-warn aips-mb-8' }, [
+            h('details', null, [
+              h('summary', null, `扫描时有 ${snap.warnings.length} 条分类提示`),
+              ...snap.warnings.map((w) => h('div', { class: 'aips-mt-6' }, w)),
+            ]),
+            failedTracks.value.length ? h('button', {
+              class: 'aips-btn aips-btn-sm aips-mt-6', disabled: busy.value,
+              onClick: () => handleRejudge(failedTracks.value),
+            }, `重试全部失败项（${failedTracks.value.length}）`) : null,
+          ]) : null,
 
           previewSubTab.value === 'classify' && snap.predictions.length ? renderReviewBar() : null,
           previewSubTab.value === 'classify'
@@ -607,10 +656,7 @@ export function createMainPage(ctx, service, { openSettings }) {
               ? h('p', { class: 'aips-muted aips-text-sm', role: 'tabpanel' },
                   targetTab.value || songQuery.value.trim() ? '当前条件下没有匹配的歌曲。' :
                     reviewOnly.value ? '没有待确认的歌曲。' : '没有待归类的新增红心歌曲。')
-              : h(
-                  'div',
-                  { class: 'aips-stack', role: 'tabpanel' },
-                  visibleTracks.value.map((item) => {
+              : renderRows(visibleTracks.value, 'classify', (item) => {
                     const f = item.feature;
                     return h(
                       'div',
@@ -725,13 +771,9 @@ export function createMainPage(ctx, service, { openSettings }) {
                       ]
                     );
                   })
-                )
             : snap.diff.allRemovals.length === 0
               ? h('p', { class: 'aips-muted aips-text-sm' }, '没有需要清理的曲目。')
-              : h(
-                  'div',
-                  { class: 'aips-stack', style: 'gap: 4px;' },
-                  snap.diff.allRemovals.map((rm) =>
+              : renderRows(snap.diff.allRemovals, 'cleanup', (rm) =>
                     h('label', { class: 'aips-inline-row aips-check-row', key: rm.id }, [
                       h('div', { class: 'aips-row-gap' }, [
                         h('input', {
@@ -745,8 +787,7 @@ export function createMainPage(ctx, service, { openSettings }) {
                       ]),
                       h('span', { class: 'aips-text-xs aips-muted' }, rm.reasonText),
                     ])
-                  )
-                ),
+                  ),
         ]);
       };
 
