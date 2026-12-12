@@ -44,17 +44,58 @@ export function createMainPage(ctx, service, { openSettings }) {
       const previewSubTab = ref('classify'); // 'classify' | 'cleanup'
       const organizeReport = ref(null);
       const historyRuns = ref([]);
+      const latestRun = ref(null);
+      const historyQuery = ref('');
+      const onlyFailed = ref(false);
+      const cursors = ref([]);
+      const hasNextPage = ref(false);
+      const historyLoading = ref(false);
+      const pageSize = 20;
+      let requestId = 0;
+      let searchTimer;
       const expandedRunId = ref(null);
       const historyRevision = ref(0);
       const reclassifyingKey = ref('');
 
       const refreshHistory = async () => {
+        clearTimeout(searchTimer);
+        const request = ++requestId;
+        historyLoading.value = true;
         try {
-          historyRuns.value = await service.db.getSyncRuns(20);
+          const filters = {
+            query: historyQuery.value, failedOnly: onlyFailed.value,
+            before: cursors.value[cursors.value.length - 1],
+          };
+          const runs = await service.db.getSyncRuns(pageSize + 1, filters);
+          if (request !== requestId) return;
+          historyRuns.value = runs.slice(0, pageSize);
+          hasNextPage.value = runs.length > pageSize;
+          if (!filters.before && !filters.query && !filters.failedOnly) latestRun.value = runs[0] || null;
           historyRevision.value++;
         } catch (err) {
-          ctx.toast.danger(`读取整理记录失败：${err?.message || String(err)}`);
+          if (request === requestId) ctx.toast.danger(`读取整理记录失败：${err?.message || String(err)}`);
+        } finally {
+          if (request === requestId) historyLoading.value = false;
         }
+      };
+
+      const searchHistory = (delayed = false) => {
+        clearTimeout(searchTimer);
+        requestId++;
+        expandedRunId.value = null;
+        cursors.value = [];
+        if (!delayed) return refreshHistory();
+        historyLoading.value = true;
+        searchTimer = setTimeout(refreshHistory, 220);
+      };
+
+      const turnPage = (forward) => {
+        expandedRunId.value = null;
+        if (forward) {
+          const { startedAt, runId } = historyRuns.value[historyRuns.value.length - 1];
+          cursors.value.push({ startedAt, runId });
+        } else cursors.value.pop();
+        return refreshHistory();
       };
 
       const loadInitial = async () => {
@@ -194,7 +235,6 @@ export function createMainPage(ctx, service, { openSettings }) {
           const removed = songs.filter((s) => s.removed.length).length;
           const ignored = songs.filter((s) => s.ignored).length;
           const failed = res.failedAdds.length;
-          if (failed) songs.sort((a, b) => b.failures.length - a.failures.length);
           previewOpen.value = false;
           organizeReport.value = {
             runId: res.runId,
@@ -219,27 +259,42 @@ export function createMainPage(ctx, service, { openSettings }) {
         }
       };
 
-      const handleRollback = async (runId) => {
+      const handleHistoryAction = async (runId, action, key = null) => {
+        if (busy.value) return;
+        const retry = action === 'retry';
         busy.value = true;
-        statusText.value = '正在撤销该批次操作...';
+        statusText.value = retry ? '正在核对最新歌单并重试失败项…' : '正在撤销歌单改动…';
         try {
-          const res = await service.rollbackRun(runId);
-          ctx.toast.success(`已撤销：恢复 ${res.restoredAdd} 首，移回 ${res.revertedRemove} 首`);
-          if (organizeReport.value?.runId === runId) {
-            organizeReport.value = null;
+          if (retry) {
+            const res = await service.retryFailed(runId, key);
+            const changed = res.actualAdd + res.actualRemove;
+            const message = (changed ? `重试成功 ${changed} 条` : '本次没有写入改动') +
+              (res.skipped ? `，已跳过 ${res.skipped} 条` : '') +
+              (res.failedAdds.length ? `，仍失败 ${res.failedAdds.length} 条` : '');
+            if (res.ok) ctx.toast.success(message);
+            else ctx.toast.warning(message);
+          } else {
+            const res = await service.rollbackRun(runId, key);
+            ctx.toast.success(`已撤销，恢复 ${res.restoredAdd} 条，移出 ${res.revertedRemove} 条`);
           }
-          await refreshHistory();
         } catch (err) {
-          ctx.toast.danger(`撤销失败：${err?.message || String(err)}`);
+          ctx.toast.danger(`${retry ? '重试' : '撤销'}未完成：${err?.message || String(err)}`);
         } finally {
+          // 部分完成也会改变可撤销的范围，丢弃旧预览并从数据库刷新状态。
+          if (organizeReport.value?.runId === runId) organizeReport.value = null;
+          snapshot.value = null;
+          previewOpen.value = false;
+          await refreshHistory();
           busy.value = false;
           statusText.value = '';
         }
       };
 
+      const handleRollback = (runId, key = null) => handleHistoryAction(runId, 'undo', key);
+
       // ---------- 极简主视图渲染 ----------
       const renderHomeView = () => {
-        const lastRun = historyRuns.value[0] || null;
+        const lastRun = latestRun.value;
         const rep = organizeReport.value;
 
         return h('div', { class: 'aips-home-wrap' }, [
@@ -536,13 +591,24 @@ export function createMainPage(ctx, service, { openSettings }) {
       // ---------- 整理记录与一键撤销视图 ----------
       const renderHistoryRun = (run) => {
         const expanded = expandedRunId.value === run.runId;
-        const badge = run.status === 'completed' ? 'new' : run.status === 'error' ? 'danger' : 'warn';
+        const recovered = run.retried && !run.failed && run.status === 'partial';
+        const badge = recovered || run.status === 'completed' ? 'new' : run.status === 'error' ? 'danger' : 'warn';
+        const undoLabel = run.undone ? (run.undoable ? '部分撤销' : '已撤销') : '';
+        const canEdit = run.status !== 'running';
         return h('tbody', { key: run.runId }, [
           h('tr', { class: expanded ? 'aips-history-selected' : '' }, [
             h('td', { class: 'aips-text-xs' }, formatTime(run.startedAt)),
-            h('td', null, h('span', { class: ['aips-badge', `aips-badge-${badge}`] }, RUN_STATUS[run.status] || run.status)),
+            h('td', null, [
+              h('span', { class: ['aips-badge', `aips-badge-${badge}`] }, recovered ? '已重试' : RUN_STATUS[run.status] || run.status),
+              undoLabel ? h('div', { class: 'aips-muted aips-text-xs aips-mt-2' }, undoLabel) : null,
+            ]),
             h('td', null, String(run.likedCountAfter || run.likedCountBefore)),
-            h('td', null, `移出 ${run.actualRemove} / 新增 ${run.actualAdd}`),
+            h('td', null, [
+              run.summary?.retryOf ? h('span', { class: 'aips-muted aips-text-xs' }, '重试 · ') : null,
+              `移出 ${run.actualRemove} / 新增 ${run.actualAdd}`,
+              run.failed ? h('div', { class: 'aips-text-danger aips-text-xs' }, `失败 ${run.failed} 条`) : null,
+              run.retried ? h('div', { class: 'aips-text-xs aips-muted' }, `重试成功 ${run.retried} 条`) : null,
+            ]),
             h('td', null, [
               h('div', { class: 'aips-row-gap' }, [
                 h('button', {
@@ -554,16 +620,20 @@ export function createMainPage(ctx, service, { openSettings }) {
                 h('button', {
                   type: 'button',
                   class: 'aips-btn aips-btn-xs',
-                  disabled: busy.value || (run.actualAdd === 0 && run.actualRemove === 0),
+                  disabled: busy.value || !canEdit || !run.undoable,
                   onClick: () => handleRollback(run.runId),
-                }, '撤销此批次'),
+                }, run.undone ? (run.undoable ? '撤销剩余' : '已撤销') : '撤销此批次'),
               ]),
             ]),
           ]),
           expanded
             ? h('tr', null, [
                 h('td', { colspan: 5, class: 'aips-history-detail' }, [
-                  h(RunDetails, { key: historyRevision.value, run }),
+                  h(RunDetails, {
+                    key: historyRevision.value, run, busy: busy.value,
+                    undoTrack: canEdit ? (key) => handleRollback(run.runId, key) : undefined,
+                    retry: canEdit ? (id) => handleHistoryAction(run.runId, 'retry', id) : undefined,
+                  }),
                 ]),
               ])
             : null,
@@ -575,17 +645,27 @@ export function createMainPage(ctx, service, { openSettings }) {
           h('section', { class: 'aips-card' }, [
             h('div', { class: 'aips-card-header' }, [
               h('h3', { class: 'aips-title' }, '历史整理记录'),
-              h(
-                'button',
-                {
-                  class: 'aips-btn aips-btn-sm',
-                  onClick: refreshHistory,
-                },
-                '刷新'
-              ),
+              h('button', {
+                class: 'aips-btn aips-btn-sm', disabled: busy.value || historyLoading.value, onClick: refreshHistory,
+              }, '刷新'),
             ]),
+            h('div', { class: 'aips-row-gap aips-history-search' }, [
+              h('input', {
+                type: 'search', class: 'aips-input aips-input-sm', value: historyQuery.value,
+                'aria-label': '搜索全部整理记录', placeholder: '搜索歌名、歌手、歌单或日期',
+                onInput: (e) => { historyQuery.value = e.target.value; searchHistory(true); },
+                onKeydown: (e) => { if (e.key === 'Enter' && !e.isComposing) searchHistory(); },
+              }),
+              h('button', {
+                type: 'button', 'aria-pressed': onlyFailed.value,
+                class: ['aips-btn aips-btn-sm', onlyFailed.value ? 'aips-btn-primary' : ''],
+                onClick: () => { onlyFailed.value = !onlyFailed.value; return searchHistory(); },
+              }, '仅有失败项'),
+            ]),
+            busy.value || historyLoading.value
+              ? h('div', { class: 'aips-muted aips-text-xs', role: 'status' }, statusText.value || '正在读取记录…') : null,
             historyRuns.value.length === 0
-              ? h('p', { class: 'aips-muted aips-text-sm' }, '尚无整理记录。')
+              ? h('p', { class: 'aips-muted aips-text-sm' }, historyQuery.value || onlyFailed.value ? '没有匹配的记录。' : '尚无整理记录。')
               : h('table', { class: 'aips-table aips-history-table' }, [
                   h('thead', null, [
                     h('tr', null, [
@@ -598,6 +678,13 @@ export function createMainPage(ctx, service, { openSettings }) {
                   ]),
                   ...historyRuns.value.map(renderHistoryRun),
                 ]),
+            cursors.value.length || hasNextPage.value ? h('div', { class: 'aips-row-gap aips-change-pages' }, [
+              h('button', { class: 'aips-btn aips-btn-xs', disabled: busy.value || historyLoading.value || !cursors.value.length,
+                onClick: () => turnPage(false) }, '较新记录'),
+              h('span', { class: 'aips-muted aips-text-xs' }, `第 ${cursors.value.length + 1} 页`),
+              h('button', { class: 'aips-btn aips-btn-xs', disabled: busy.value || historyLoading.value || !hasNextPage.value,
+                onClick: () => turnPage(true) }, '更早记录'),
+            ]) : null,
           ]),
         ]);
 
@@ -617,6 +704,11 @@ export function createMainPage(ctx, service, { openSettings }) {
                   class: 'aips-btn aips-btn-sm',
                   onClick: () => {
                     viewMode.value = viewMode.value === 'home' ? 'history' : 'home';
+                    if (viewMode.value === 'home') {
+                      historyQuery.value = '';
+                      onlyFailed.value = false;
+                      searchHistory();
+                    }
                   },
                 },
                 viewMode.value === 'home' ? '整理记录' : '← 返回一键整理'

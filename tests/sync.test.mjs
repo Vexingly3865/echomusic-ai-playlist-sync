@@ -431,3 +431,162 @@ test('失败的模型调用不缓存，无待分类项时跳过特征提取和�
   const snap = await service.scanAndPreview();
   assert.equal(snap.predictions.length, 0);
 });
+
+async function historyFixture(t, rows) {
+  const f = await fixture(t);
+  const { db } = f.service;
+  const runId = 'history-test';
+  await db.saveSettings({
+    throttleMinMs: 0, throttleMaxMs: 0, playlistGroups: { 2: 'scene', 3: 'era', 4: 'exclusive' },
+  });
+  await db.createSyncRun({ runId, status: 'partial', startedAt: 1, summary: { userId: 7 } });
+  await db.appendSyncRunItems(rows.map(([id, list, action, status = 'failed']) => {
+    const track = normalizeRemoteTrack(rawTrack(id));
+    return {
+      runId, action, track, trackKey: track.trackKey, listId: String(list), listName: f.lists[list].name,
+      status, error: status === 'failed' ? '模拟拒绝' : '',
+    };
+  }), { updateCounts: true });
+  const writes = [];
+  f.service.kugou.addTracksRaw = async (id, tracks) => {
+    writes.push(['add', id, ...tracks.map((track) => track.fileId)]);
+    f.lists[id].ids.push(...tracks.map((track) => track.fileId));
+  };
+  f.ctx.kugou.playlist.deletePlaylistTrack = (id, files) => {
+    const removed = files.split(',').map(Number);
+    writes.push(['remove', id, ...removed]);
+    f.lists[id].ids = f.lists[id].ids.filter((n) => !removed.includes(n));
+    return { status: 1 };
+  };
+  return { ...f, db, writes, runId, items: await db.getSyncRunItems(runId) };
+}
+
+test('单曲撤销跨多张歌单，仅处理成功项，整批撤销不会再删用户后来加回的歌曲', async (t) => {
+  const { db, lists, service, runId, items, writes } = await historyFixture(t, [
+    [1, 2, 'add', 'ok'], [1, 3, 'add', 'ok'], [1, 4, 'remove'], [2, 2, 'add', 'ok'],
+  ]);
+  await service.rollbackRun(runId, items[0].trackKey);
+  assert.deepEqual(writes, [['remove', '2', 1], ['remove', '3', 1]]);
+  const [partial] = await db.getSyncRuns();
+  assert.deepEqual([partial.undoable, partial.undone, partial.failed], [1, 2, 1]);
+  assert.equal(partial.actualAdd, 3);
+  lists[2].ids.push(1);
+  await assert.rejects(service.rollbackRun(runId, items[0].trackKey), /没有可回滚/);
+  await service.rollbackRun(runId);
+  assert.deepEqual(lists[2].ids, [3, 1]);
+  assert.equal(writes.length, 3);
+  const [done] = await db.getSyncRuns();
+  assert.deepEqual([done.undoable, done.undone, done.failed], [0, 3, 1]);
+  await assert.rejects(service.rollbackRun(runId), /没有可回滚/);
+});
+
+test('单项重试新增只写原目标，新批次可撤销，原错误保留，重复重试被阻止', async (t) => {
+  const { db, service, runId, items, writes } = await historyFixture(t, [[4, 2, 'add'], [3, 3, 'add']]);
+  service.llmClient.classifyBatch = () => assert.fail('重试不应调用模型');
+  const res = await service.retryFailed(runId, items[0].id);
+  assert.equal(res.actualAdd, 1);
+  assert.deepEqual(writes, [['add', '2', 4]]);
+  const after = await db.getSyncRunItems(runId);
+  assert.deepEqual(after.map((i) => i.status), ['retried', 'failed']);
+  assert.equal(after[0].error, '模拟拒绝');
+  const [latest, prior] = await db.getSyncRuns();
+  assert.equal(latest.summary.retryOf, runId);
+  assert.equal(prior.retried, 1);
+  assert.equal(prior.undoable, 0);
+  await assert.rejects(service.retryFailed(runId, items[0].id), /没有需要重试/);
+  await service.rollbackRun(res.runId);
+  assert.deepEqual(writes[1], ['remove', '2', 4]);
+  assert.equal((await db.getSyncRuns(20, { failedOnly: true })).length, 1);
+});
+
+test('失败移出用当前 fileId 重试，服务端拒绝不会标为成功，已重新点红心则跳过', async (t) => {
+  const { ctx, service, lists, db, runId, items } = await historyFixture(t, [[5, 2, 'remove'], [3, 2, 'remove']]);
+  lists[2].ids.push(5);
+  const api = ctx.kugou.playlist;
+  const read = api.getPlaylistTracksNew;
+  api.getPlaylistTracksNew = (id) => {
+    const res = read(id);
+    for (const track of res.data.info) if (track.fileid === 5) track.fileid = 55;
+    return res;
+  };
+  let accept = false;
+  let calls = 0;
+  api.deletePlaylistTrack = (id, files) => {
+    assert.equal(id, '2');
+    assert.equal(files, '55');
+    calls++;
+    if (!accept) return { status: 0, msg: '请求被拒绝' };
+    lists[2].ids = [1, 2, 3];
+    return { status: 1 };
+  };
+  await assert.rejects(service.retryFailed(runId, items[1].id), /已变化/);
+  await assert.rejects(service.retryFailed(runId, items[0].id), /请求被拒绝/);
+  assert.equal((await db.getSyncRunItems(runId))[0].status, 'failed');
+  accept = true;
+  const result = await service.retryFailed(runId);
+  assert.equal(result.actualRemove, 1);
+  assert.equal(result.skipped, 1);
+  assert.equal(calls, 2);
+  assert.deepEqual((await db.getSyncRunItems(runId)).map((i) => i.status), ['retried', 'failed']);
+});
+
+test('不重试已取消红心、已忽略、已被排除或原账号以外的失败操作', async (t) => {
+  const { service, db, lists, writes, runId, items, ctx } = await historyFixture(t, [[4, 2, 'add'], [1, 2, 'add', 'ok']]);
+  lists[1].ids = [1, 2, 3];
+  await assert.rejects(service.retryFailed(runId), /已变化/);
+  lists[1].ids.push(4);
+  await db.saveSettings({ playlistRules: { 2: { excludeKeywords: '曲目4' } } });
+  await assert.rejects(service.retryFailed(runId), /已变化/);
+  await db.saveSettings({ playlistRules: {} });
+  await db.addIgnoredTrack(items[0].track, '测试');
+  await assert.rejects(service.retryFailed(runId), /已变化/);
+  const catalog = ctx.kugou.playlist.getUserPlaylists;
+  ctx.kugou.user.getUserDetail = () => ({ userid: 8 });
+  ctx.kugou.playlist.getUserPlaylists = () => {
+    const res = catalog();
+    for (const row of res.data.info) row.list_create_userid = 8;
+    return res;
+  };
+  await assert.rejects(service.retryFailed(runId), /切回/);
+  await assert.rejects(service.rollbackRun(runId), /切回/);
+  assert.equal(writes.length, 0);
+});
+
+test('跨批次搜索与分页按时间和批次号稳定排序，支持同一时刻、中文与特殊字符', async (t) => {
+  const { service } = await fixture(t);
+  const { db } = service;
+  for (let id = 0; id < 42; id++) {
+    const runId = 'batch-' + String(id).padStart(2, '0');
+    await db.createSyncRun({ runId, startedAt: 100, status: 'completed' });
+    await db.appendSyncRunItems([{
+      runId, listId: '2', listName: id === 0 ? '【AI】特别歌单' : '【AI】场景', action: 'add',
+      trackKey: String(id), track: { name: id === 0 ? '小舟 - Rain 100%' : '民谣' }, status: id === 0 ? 'failed' : 'ok',
+    }]);
+  }
+  const first = await db.getSyncRuns(20);
+  const next = await db.getSyncRuns(20, { before: first.at(-1) });
+  const last = await db.getSyncRuns(20, { before: next.at(-1) });
+  assert.equal(new Set([...first, ...next, ...last].map((r) => r.runId)).size, 42);
+  for (const query of ['小舟', 'rain', '%', '特别歌单', 'batch-00', '1970-01']) {
+    const hits = await db.getSyncRuns(20, { query, failedOnly: query === '1970-01' });
+    assert.deepEqual(hits.map((r) => r.runId), ['batch-00']);
+  }
+  assert.equal((await db.getSyncRuns(20, { query: "x' OR 1=1 --" })).length, 0);
+});
+
+test('撤销时不移出后来手动重新添加的同曲新记录', async (t) => {
+  const { ctx, service, runId, writes } = await historyFixture(t, [[4, 2, 'add']]);
+  const read = ctx.kugou.playlist.getPlaylistTracksNew;
+  let fileId = 500;
+  ctx.kugou.playlist.getPlaylistTracksNew = (id) => {
+    const res = read(id);
+    if (id === '2') for (const track of res.data.info) if (track.fileid === 4) track.fileid = fileId;
+    return res;
+  };
+  const retry = await service.retryFailed(runId);
+  assert.equal(retry.items[0].track.addedFileId, 500);
+  fileId++;
+  const undone = await service.rollbackRun(retry.runId);
+  assert.equal(undone.revertedRemove, 0);
+  assert.deepEqual(writes, [['add', '2', 4]]);
+});

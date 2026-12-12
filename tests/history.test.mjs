@@ -117,3 +117,37 @@ test('部分完成时失败项优先显示，忽略与失败均不计入成功�
   assert.match(text(ignored.render()), /永久忽略 1 首/);
   assert.doesNotMatch(text(ignored.render()), /撤销本次整理|已更新 0 张歌单/);
 });
+
+test('历史明细置顶失败，确认后才按明细编号重试或按歌曲撤销', async () => {
+  const rows = [
+    { id: 1, trackKey: 'A', action: 'add', status: 'ok' },
+    { id: 2, trackKey: 'B', action: 'remove', status: 'failed', error: '服务端拒绝' },
+    { id: 3, trackKey: 'C', action: 'add', status: 'retried' },
+    { id: 4, trackKey: 'D', action: 'remove', status: 'undone' },
+  ].map((row) => ({ ...row, track: { name: '歌曲' + row.trackKey }, listName: '歌单' + row.trackKey }));
+  const actions = [];
+  const { render, mounted } = mount((vue) =>
+    createRunDetails({ vue }, { getSyncRunItems: async () => rows }).setup({
+      run: { runId: 'test' },
+      undoTrack: (key) => actions.push(['undo', key]),
+      retry: (id) => actions.push(['retry', id]),
+    }));
+  await mounted();
+  const click = (label) => nodes(render()).find((n) => n.tag === 'button' && text(n) === label).props.onClick();
+  const songs = () => nodes(render()).filter((n) => n.tag === 'li');
+  assert.match(text(songs()[0]), /歌曲B.*移出失败.*服务端拒绝/);
+  assert.match(text(render()), /重试成功.*已撤销/);
+  click('只看失败（1 条）');
+  assert.equal(songs().length, 1);
+  click('重试此项');
+  click('取消');
+  assert.equal(actions.length, 0);
+  click('重试此项');
+  click('确认重试');
+  click('显示全部');
+  click('撤销此曲');
+  assert.deepEqual(actions, [['retry', 2]]);
+  click('确认撤销 1 条');
+  assert.deepEqual(actions, [['retry', 2], ['undo', 'A']]);
+  assert.equal(nodes(render()).filter((n) => n.children === '撤销此曲').length, 1);
+});

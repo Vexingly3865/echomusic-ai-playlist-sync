@@ -481,6 +481,7 @@ CREATE TABLE IF NOT EXISTS sync_run_items (
   created_at INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_sync_runs_time ON sync_runs(started_at DESC, run_id DESC);
 CREATE INDEX IF NOT EXISTS idx_sync_run_items_run_id ON sync_run_items(run_id);
 CREATE INDEX IF NOT EXISTS idx_user_feedback_track_key ON user_feedback(track_key);
 `;
@@ -1087,7 +1088,7 @@ class PluginDatabase {
     if (!result?.ok) throw new Error('保存整理结果失败，请检查本机存储');
   }
 
-  async appendSyncRunItems(items, { updateCounts = false } = {}) {
+  async appendSyncRunItems(items, { updateCounts = false, retryOf = null } = {}) {
     if (!items.length) return;
     const now = Date.now();
     const stmts = items.map((item) => ({
@@ -1105,6 +1106,17 @@ class PluginDatabase {
         now,
       ],
     }));
+    // 新批次的实际成功明细和原批次的重试状态同事务提交。
+    if (retryOf) {
+      for (const item of items) {
+        if (item.status !== 'ok' || !item.retryItemId) continue;
+        stmts.push({
+          sql: `UPDATE sync_run_items SET status = 'retried'
+                WHERE id = ? AND run_id = ? AND status = 'failed' AND action = ? AND list_id = ? AND track_key = ?`,
+          params: [item.retryItemId, retryOf, item.action, item.listId, item.trackKey],
+        });
+      }
+    }
     if (updateCounts) {
       // 计数和变动明细一起提交，任务中途退出也能在历史页找到可撤销项。
       const count = (action) => items.filter((i) => i.action === action && i.status === 'ok').length;
@@ -1116,15 +1128,54 @@ class PluginDatabase {
     await this._execTxChunked(stmts);
   }
 
-  async getSyncRuns(limit = 30) {
+  async markUndone(runId, items) {
+    await this._execTxChunked(items.map(({ id }) => ({
+      sql: "UPDATE sync_run_items SET status = 'undone' WHERE run_id = ? AND id = ? AND status = 'ok' AND action IN ('add', 'remove')",
+      params: [runId, id],
+    })));
+  }
+
+  async getSyncRunContext(runId) {
     await this._ensureOpen();
-    const res = await this.db.all('SELECT * FROM sync_runs ORDER BY started_at DESC', [], { limit });
+    const res = await this.db.get('SELECT status, summary_json FROM sync_runs WHERE run_id = ?', [runId]);
+    if (!res?.ok) throw new Error('无法核对整理批次');
+    return { status: res.row?.status, summary: safeParse(res.row?.summary_json, {}) };
+  }
+
+  async getSyncRuns(limit = 30, { query = '', before = null, failedOnly = false } = {}) {
+    await this._ensureOpen();
+    const where = [];
+    const params = [];
+    if (before) {
+      where.push('(r.started_at < ? OR (r.started_at = ? AND r.run_id < ?))');
+      params.push(before.startedAt, before.startedAt, before.runId);
+    }
+    const term = query.trim().toLowerCase();
+    if (term) {
+      where.push(`(instr(lower(r.run_id), ?) > 0 OR instr(datetime(r.started_at / 1000, 'unixepoch', 'localtime'), ?) > 0
+        OR EXISTS (SELECT 1 FROM sync_run_items x WHERE x.run_id = r.run_id AND
+          (instr(lower(x.list_name), ?) > 0 OR instr(lower(x.track_json), ?) > 0)))`);
+      params.push(term, term, term, term);
+    }
+    const res = await this.db.all(`SELECT r.*,
+        COUNT(CASE WHEN i.status = 'ok' AND i.action IN ('add','remove') THEN 1 END) AS undoable,
+        COUNT(CASE WHEN i.status = 'undone' THEN 1 END) AS undone,
+        COUNT(CASE WHEN i.status = 'failed' THEN 1 END) AS failed,
+        COUNT(CASE WHEN i.status = 'retried' THEN 1 END) AS retried
+      FROM sync_runs r LEFT JOIN sync_run_items i ON i.run_id = r.run_id
+      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      GROUP BY r.run_id ${failedOnly ? 'HAVING failed > 0' : ''}
+      ORDER BY r.started_at DESC, r.run_id DESC`, params, { limit });
     if (!res?.ok) throw new Error(res?.error || '无法读取整理记录');
     return res.rows.map((r) => ({
       runId: r.run_id,
       startedAt: Number(r.started_at),
       finishedAt: Number(r.finished_at),
       status: r.status,
+      undoable: Number(r.undoable ?? (r.actual_add || 0) + (r.actual_remove || 0)),
+      undone: Number(r.undone || 0),
+      failed: Number(r.failed || 0),
+      retried: Number(r.retried || 0),
       likedCountBefore: Number(r.liked_count_before),
       likedCountAfter: Number(r.liked_count_after),
       plannedRemove: Number(r.planned_remove),
@@ -3288,7 +3339,10 @@ async function safeAddTracksToPlaylist({
 
     // 即使本轮发现顺序异常或下一轮请求中止，也先保存已经实读确认的增量。
     if (accepted.length || rejected.length) {
-      await onBatchProgress?.({ listName, addedSoFar: succeeded.length, total: tracksToAdd.length, accepted, rejected });
+      await onBatchProgress?.({
+        listName, addedSoFar: succeeded.length, total: tracksToAdd.length, accepted, rejected,
+        liveTracks: afterSnap.tracks,
+      });
     }
     if (!verifyRelativeOrderPreserved(beforeSnap.tracks, afterSnap.tracks).preserved) {
       throw new Error(`歌单『${listName}』原有曲目相对顺序发生异常变化，已安全停止写入`);
@@ -3370,6 +3424,10 @@ async function executeSyncPlan({
 
   const signal = taskHandle.signal;
   const runItemsLog = [];
+  const context = { userId: plan.userId, retryOf: plan.retryOf };
+  const retryIds = new Map((plan.retryItems || []).map((row) => [
+    [row.action, row.listId, row.trackKey].join(':'), row.id,
+  ]));
   let savedThrough = 0;
   let actualRemove = 0;
   let actualAdd = 0;
@@ -3380,10 +3438,13 @@ async function executeSyncPlan({
   // 每次只提交未保存的明细，异常收尾时不会重复写入已经成功的批次。
   const saveProgress = async () => {
     // 数据库每 400 条语句分事务，留一条语句在同一事务中更新批次计数。
-    const itemLimit = 399;
+    const itemLimit = plan.retryOf ? 199 : 399;
     while (savedThrough < runItemsLog.length) {
       const rows = runItemsLog.slice(savedThrough, savedThrough + itemLimit);
-      await db.appendSyncRunItems(rows, { updateCounts: true });
+      if (plan.retryOf) {
+        for (const row of rows) row.retryItemId = retryIds.get([row.action, row.listId, row.trackKey].join(':'));
+      }
+      await db.appendSyncRunItems(rows, { updateCounts: true, retryOf: plan.retryOf });
       savedThrough += rows.length;
     }
   };
@@ -3406,7 +3467,7 @@ async function executeSyncPlan({
       likedCountBefore: plan.likedCountBefore || 0,
       plannedRemove: plannedRemoveCount,
       plannedAdd: plannedAddCount,
-      summary: { playlists: involvedListIds.length },
+      summary: { ...context, playlists: involvedListIds.length },
     });
     // 0. 写入永久忽略清单（立即本地持久化）
     for (const ign of plan.ignoreEntries || []) {
@@ -3506,7 +3567,7 @@ async function executeSyncPlan({
               listId,
               listName: group.listName,
               trackKey: c.track.trackKey,
-              track: c.track,
+              track: { ...c.track, reasonType: c.reasonType },
               status: 'failed',
               error: err?.message || String(err),
             });
@@ -3540,12 +3601,15 @@ async function executeSyncPlan({
         likedKeySet,
         settings,
         signal,
-        onBatchProgress: async ({ accepted, rejected, addedSoFar, total }) => {
+        onBatchProgress: async ({ accepted, rejected, addedSoFar, total, liveTracks }) => {
           actualAdd += accepted.length;
           completedOps += accepted.length + rejected.length;
           const base = { runId, action: 'add', listId, listName: group.listName };
           for (const track of accepted) {
-            runItemsLog.push({ ...base, trackKey: track.trackKey, track, status: 'ok', error: '' });
+            // 新增后的目标歌单 fileId 和红心歌单中的 fileId 可以不同。以后只撤销当时那条记录。
+            const matching = liveTracks.filter((t) => t.trackKey === track.trackKey);
+            const addedFileId = matching.length === 1 ? matching[0].fileId : null;
+            runItemsLog.push({ ...base, trackKey: track.trackKey, track: { ...track, addedFileId }, status: 'ok', error: '' });
           }
           for (const { track, error } of rejected) {
             failedAdds.push({ listName: group.listName, track, error });
@@ -3589,6 +3653,7 @@ async function executeSyncPlan({
 
     const finalStatus = failedAdds.length > 0 ? 'partial' : 'completed';
     const summary = {
+      ...context,
       actualRemove,
       actualAdd,
       failedAddCount: failedAdds.length,
@@ -3621,7 +3686,7 @@ async function executeSyncPlan({
       likedCountAfter: likedCountBefore,
       actualRemove,
       actualAdd,
-      summary: { actualRemove, actualAdd },
+      summary: { ...context, actualRemove, actualAdd },
       error: err?.message || String(err),
     }).catch(() => {});
 
@@ -3636,16 +3701,19 @@ async function executeSyncPlan({
 /**
  * 按批次一键恢复误操作（反向执行：把该批次 remove 的加回去、add 的移除掉）
  */
-async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings }) {
+async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings, trackKey = null }) {
+  const { summary, status } = await db.getSyncRunContext(runId);
+  if (status === 'running') throw new Error('该批次还在执行中');
   const items = await db.getSyncRunItems(runId);
-  const okItems = items.filter((i) => i.status === 'ok' && (i.action === 'add' || i.action === 'remove'));
+  const okItems = items.filter((i) => (trackKey === null || i.trackKey === trackKey) &&
+    i.status === 'ok' && (i.action === 'add' || i.action === 'remove'));
   if (okItems.length === 0) {
     throw new Error('该同步批次没有可回滚的成功记录');
   }
 
   const taskHandle = ctx.tasks.register({
     id: `ai-rollback:${runId}:${Date.now()}`,
-    title: '回滚历史同步批次',
+    title: trackKey === null ? '撤销历史整理批次' : '撤销单曲改动',
     subtitle: `准备反向处理 ${okItems.length} 条记录...`,
     status: 'running',
     progress: 0,
@@ -3660,51 +3728,69 @@ async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings }) {
   const maxMs = Number(settings.throttleMaxMs ?? 600);
 
   try {
-    await db.invalidatePlaylists?.(okItems.map((item) => item.listId));
-    // 1. 反向恢复原 remove -> 重新 add 回对应歌单
-    const toRestoreByList = new Map();
-    const toUndoAddByList = new Map();
+    const userId = await kugouClient.getCurrentUserId(signal);
+    if (summary.userId && String(summary.userId) !== String(userId)) throw new Error('请切回整理时的酷狗账号');
+    const catalog = await kugouClient.getAllUserPlaylists(signal);
+    const { aiPlaylists } = kugouClient.classifyOwnedPlaylists(catalog, userId, settings.prefix);
+    const owned = new Set(aiPlaylists.map((list) => list.listId));
+    if (okItems.some((it) => !owned.has(it.listId))) throw new Error('原歌单已不在当前账号的 AI 歌单中，已停止撤销');
+    await db.invalidatePlaylists(okItems.map((item) => item.listId));
+    const toRestore = new Map();
+    const toRemove = new Map();
     for (const it of okItems) {
-      if (it.action === 'remove') {
-        if (!toRestoreByList.has(it.listId)) toRestoreByList.set(it.listId, { listName: it.listName, tracks: [] });
-        toRestoreByList.get(it.listId).tracks.push(it.track);
-      } else if (it.action === 'add') {
-        if (!toUndoAddByList.has(it.listId)) toUndoAddByList.set(it.listId, { listName: it.listName, tracks: [] });
-        toUndoAddByList.get(it.listId).tracks.push(it.track);
-      }
+      const groups = it.action === 'remove' ? toRestore : toRemove;
+      if (!groups.has(it.listId)) groups.set(it.listId, []);
+      groups.get(it.listId).push(it);
     }
 
-    for (const [listId, group] of toRestoreByList) {
-      if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
-      const { succeeded, failed } = await safeAddTracksToPlaylist({
-        kugouClient,
-        listId,
-        listName: group.listName,
-        tracksToAdd: group.tracks,
-        likedKeySet: null, // 回滚原被删曲目时不限制红心
-        settings,
-        signal,
+    // 先恢复原移出项。每轮实读成功后即记录进度，中断后不再反向处理已恢复的项。
+    for (const [listId, rows] of toRestore) {
+      const listName = rows[0].listName;
+      const pending = new Set(rows);
+      const { failed } = await safeAddTracksToPlaylist({
+        kugouClient, listId, listName, tracksToAdd: rows.map((row) => row.track),
+        likedKeySet: null, settings, signal,
+        onBatchProgress: async ({ accepted, rejected }) => {
+          const done = [];
+          for (const row of pending) {
+            if (accepted.includes(row.track)) done.push(row);
+            else if (!rejected.some((r) => r.track === row.track)) continue;
+            pending.delete(row);
+          }
+          restoredAdd += accepted.length;
+          if (done.length) await db.markUndone(runId, done);
+        },
       });
-      restoredAdd += succeeded.length;
+      // 被去重跳过的曲目在云端已存在。
+      if (pending.size) await db.markUndone(runId, [...pending]);
       if (failed.length) {
-        throw new Error(`撤销未完成，已恢复 ${restoredAdd} 首。歌单『${group.listName}』有 ${failed.length} 首未能加回，已停止后续操作。${failed[0].error}`);
+        throw new Error(`撤销未完成，已恢复 ${restoredAdd} 首。歌单『${listName}』有 ${failed.length} 首未能加回，已停止后续操作。${failed[0].error}`);
       }
     }
 
-    // 2. 反向撤销原 add -> 从对应歌单删掉对应曲目
-    for (const [listId, group] of toUndoAddByList) {
+    // 只移除原批次新增的同一版本。多个匹配项无法区分时保留原状。
+    for (const [listId, rows] of toRemove) {
       if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
-      const livePl = await kugouClient.readPlaylistTracks(listId, group.listName, signal);
-      const targetKeySet = buildMatchKeySet(group.tracks);
-      const fileIdsToDel = livePl.tracks
-        .filter((t) => hasTrackMatch(t, targetKeySet))
-        .map((t) => t.fileId);
-
-      for (let i = 0; i < fileIdsToDel.length; i += 40) {
-        const chunk = fileIdsToDel.slice(i, i + 40);
-        await kugouClient.deleteTracksRaw(listId, chunk, signal);
-        revertedRemove += chunk.length;
-        if (i + 40 < fileIdsToDel.length) await sleepAbortable(randomJitter(minMs, maxMs), signal);
+      const live = await kugouClient.readPlaylistTracks(listId, rows[0].listName, signal);
+      const targets = [];
+      const absent = [];
+      for (const row of rows) {
+        const matches = live.tracks.filter((t) => t.trackKey === row.trackKey &&
+          (!row.track.addedFileId || row.track.addedFileId === t.fileId));
+        if (matches.length > 1 || (matches.length === 1 && !matches[0].fileId)) {
+          throw new Error('无法唯一确定待移出的曲目，已停止撤销');
+        }
+        if (matches.length) targets.push({ row, fileId: matches[0].fileId });
+        else absent.push(row);
+      }
+      if (absent.length) await db.markUndone(runId, absent);
+      for (let i = 0; i < targets.length; i += 40) {
+        const chunk = targets.slice(i, i + 40);
+        const files = [...new Set(chunk.map((target) => target.fileId))];
+        await kugouClient.deleteTracksRaw(listId, files, signal);
+        await db.markUndone(runId, chunk.map((target) => target.row));
+        revertedRemove += files.length;
+        if (i + 40 < targets.length) await sleepAbortable(randomJitter(minMs, maxMs), signal);
       }
     }
 
@@ -3724,6 +3810,55 @@ async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings }) {
 __exports.safeAddTracksToPlaylist = safeAddTracksToPlaylist;
 __exports.executeSyncPlan = executeSyncPlan;
 __exports.rollbackSyncRun = rollbackSyncRun;
+
+});
+
+__define("./sync/retry.js", (__require, __exports) => {
+const { evaluateKeywordRules } = __require("./classifier/rules.js");
+const { extractTrackFeature } = __require("./classifier/features.js");
+
+// 用最新差异与原失败明细取交集，绝不把本次发现的其他增删带入重试。
+function buildRetryPlan({ runId, rows, library, albumCache, playlistStore }) {
+  const { userId, diff, profiles, likedData } = library;
+  const byId = new Map(profiles.filter((p) => p.enabled !== false).map((p) => [p.listId, p]));
+  const candidates = new Map(diff.toClassify.map((item) => [item.track.trackKey, item]));
+  const cleanup = new Map(diff.allRemovals.map((rm) => [rm.listId + ':' + rm.track.trackKey, rm]));
+  const removals = [];
+  const additions = new Map();
+  const retryItems = [];
+  const seen = new Set();
+  for (const row of rows) {
+    const profile = byId.get(row.listId);
+    const key = row.listId + ':' + row.trackKey;
+    if (!profile || seen.has(key) || row.status !== 'failed') continue;
+    if (row.action === 'remove') {
+      const rm = cleanup.get(key);
+      if (!rm || diff.circuitBreaker.tripped || !rm.fileId) continue;
+      if (row.track.reasonType && row.track.reasonType !== rm.reasonType) continue;
+      removals.push(rm);
+    } else if (row.action === 'add') {
+      const candidate = candidates.get(row.trackKey);
+      if (!candidate || candidate.existingPlaylists.some((p) => p.listId === row.listId)) continue;
+      if (profile.isExclusive ? !candidate.isCompletelyNew : !candidate.missingDimensions.includes(profile.dimensionGroup)) continue;
+      const track = candidate.track;
+      if (playlistStore?.favoritesLoaded && typeof playlistStore.isFavoriteSong === 'function' &&
+          !playlistStore.isFavoriteSong({ mixSongId: track.mixId, hash: track.hash, id: track.mixId || track.hash })) continue;
+      const rules = evaluateKeywordRules(extractTrackFeature(track, albumCache), profiles);
+      if (rules.keywordBoosts.get(row.listId)?.excluded) continue;
+      if (rules.matchedExclusive.length && rules.matchedExclusive[0].listId !== row.listId) continue;
+      if (!additions.has(row.listId)) additions.set(row.listId, { listId: row.listId, listName: profile.name, tracks: [] });
+      additions.get(row.listId).tracks.push(track);
+    } else continue;
+    seen.add(key);
+    retryItems.push(row);
+  }
+  return {
+    userId, retryOf: runId, retryItems, likedCountBefore: likedData.tracks.length,
+    additions: [...additions.values()], removals,
+  };
+}
+
+__exports.buildRetryPlan = buildRetryPlan;
 
 });
 
@@ -4221,6 +4356,7 @@ const { buildTrainingDataset, LocalPlaylistModel } = __require("./classifier/loc
 const { ClassificationOrchestrator } = __require("./classifier/index.js");
 const { LlmClient } = __require("./classifier/llmClient.js");
 const { executeSyncPlan, rollbackSyncRun } = __require("./sync/runner.js");
+const { buildRetryPlan } = __require("./sync/retry.js");
 const { ConfigSync } = __require("./sync/config.js");
 
 class AiPlaylistSyncService {
@@ -4279,25 +4415,11 @@ class AiPlaylistSyncService {
     }));
   }
 
-  /**
-   * 只读扫描，完整模式跳过歌单与大模型推荐缓存：
-   * 1. 拉取用户歌单与全部『我喜欢』/『【AI】』歌单曲目（校验 list_ver 一致性）
-   * 2. 合并/初始化本地歌单画像（维度分组、独占开关、语义描述、置顶代表曲）
-   * 3. 提取曲目特征（可选增量补齐专辑简介缓存）并用已分类歌曲训练本地模型
-   * 4. 计算多维度 + 独占互斥 + 永久忽略 Diff
-   * 5. 按所选模式（cloud / local）运行分类推荐
-   */
-  async scanAndPreview(onStatus = null, signal = null, { full = false } = {}) {
-    const settings = await this.db.getSettings();
-    this.kugou.updateSettings(settings);
-
-    const report = (msg) => {
-      if (onStatus) onStatus(msg);
-    };
-
+  async readLibrary(settings, { full = false, signal = null, report = () => {}, expectedUser = null } = {}) {
     report('正在验证酷狗登录态并拉取歌单目录...');
     const { userId, liked, aiPlaylists, otherOwned } = await this.getPlaylistCatalog(settings.prefix, signal);
 
+    if (expectedUser && String(expectedUser) !== String(userId)) throw new Error('请切回整理时的酷狗账号');
     report(`正在分页读取『我喜欢』(${liked.count} 首) 与 ${aiPlaylists.length} 张【AI】歌单...`);
     const cache = new ScanCache(this.db, userId, full);
     const likedData = await cache.playlist(this.kugou, liked, signal);
@@ -4320,7 +4442,7 @@ class AiPlaylistSyncService {
       settings.playlistGroups,
       settings.playlistRules
     );
-    const ignoredTracks = await this.db.getIgnoredTracks();
+    const ignoredTracks = await this.db.getIgnoredTracks(true);
     const lastLikedCount = await this.db.getLastLikedCount();
 
     // 精确 Diff
@@ -4333,6 +4455,28 @@ class AiPlaylistSyncService {
       lastLikedCount,
       settings,
     });
+
+    return { userId, liked, otherOwned, likedData, aiLoaded, profiles, ignoredTracks, diff, cache };
+  }
+
+  /**
+   * 只读扫描，完整模式跳过歌单与大模型推荐缓存：
+   * 1. 拉取用户歌单与全部『我喜欢』/『【AI】』歌单曲目（校验 list_ver 一致性）
+   * 2. 合并/初始化本地歌单画像（维度分组、独占开关、语义描述、置顶代表曲）
+   * 3. 提取曲目特征（可选增量补齐专辑简介缓存）并用已分类歌曲训练本地模型
+   * 4. 计算多维度 + 独占互斥 + 永久忽略 Diff
+   * 5. 按所选模式（cloud / local）运行分类推荐
+   */
+  async scanAndPreview(onStatus = null, signal = null, { full = false } = {}) {
+    const settings = await this.db.getSettings();
+    this.kugou.updateSettings(settings);
+
+    const report = (msg) => {
+      if (onStatus) onStatus(msg);
+    };
+
+    const { userId, liked, otherOwned, likedData, aiLoaded, profiles, ignoredTracks, diff, cache } =
+      await this.readLibrary(settings, { full, signal, report });
 
     let classifyResult = { predictions: [], warnings: [], llmUsedCount: 0, effectiveMode: settings.classifierMode };
     const featureMap = new Map();
@@ -4519,7 +4663,21 @@ class AiPlaylistSyncService {
   /**
    * 确认并提交后台同步任务
    */
+  async withSyncLock(operation) {
+    if (this.syncBusy) throw new Error('已有歌单操作正在进行，请稍后再试');
+    this.syncBusy = true;
+    try {
+      return await operation();
+    } finally {
+      this.syncBusy = false;
+    }
+  }
+
   async runConfirmedSync(onNavigateDetail = null) {
+    return this.withSyncLock(() => this.executePreview(onNavigateDetail));
+  }
+
+  async executePreview(onNavigateDetail) {
     if (!this.lastSnapshot) throw new Error('请先执行扫描并预览');
     const snap = this.lastSnapshot;
     const settings = await this.db.getSettings();
@@ -4594,16 +4752,42 @@ class AiPlaylistSyncService {
     }
   }
 
-  // ---------- 批次撤销 ----------
+  // ---------- 整理记录 ----------
+  async rollbackRun(runId, trackKey = null) {
+    return this.withSyncLock(async () => {
+      const settings = await this.db.getSettings();
+      this.kugou.updateSettings(settings);
+      this.lastSnapshot = null;
+      return rollbackSyncRun({
+        ctx: this.ctx, db: this.db, kugouClient: this.kugou, runId, settings, trackKey,
+      });
+    });
+  }
 
-  async rollbackRun(runId) {
-    const settings = await this.db.getSettings();
-    return rollbackSyncRun({
-      ctx: this.ctx,
-      db: this.db,
-      kugouClient: this.kugou,
-      runId,
-      settings,
+  async retryFailed(runId, itemId = null) {
+    return this.withSyncLock(async () => {
+      const { summary, status } = await this.db.getSyncRunContext(runId);
+      if (!status || status === 'running') throw new Error('请在整理结束后重试');
+      const rows = (await this.db.getSyncRunItems(runId)).filter((row) =>
+        row.status === 'failed' && (itemId === null || row.id === itemId));
+      if (!rows.length) throw new Error('没有需要重试的失败记录');
+      const settings = await this.db.getSettings(true);
+      this.kugou.updateSettings(settings);
+      const library = await this.readLibrary(settings, { full: true, expectedUser: summary.userId });
+      const plan = buildRetryPlan({
+        runId, rows, library, albumCache: await this.db.getAlbumCacheMap(), playlistStore: this.ctx.stores?.playlist,
+      });
+      if (!plan.retryItems.length) {
+        throw new Error(library.diff.circuitBreaker.tripped && rows.some((row) => row.action === 'remove')
+          ? library.diff.circuitBreaker.reason
+          : '红心、歌单或分类规则已变化，没有仍需执行的操作。请重新扫描核对。');
+      }
+      this.lastSnapshot = null;
+      const result = await executeSyncPlan({
+        ctx: this.ctx, db: this.db, kugouClient: this.kugou, plan, profiles: library.profiles, settings,
+      });
+      const skipped = rows.length - result.items.length;
+      return { ...result, skipped, ok: result.ok && !skipped };
     });
   }
 }
@@ -4627,14 +4811,18 @@ function groupByTrack(items) {
       const { title, artistText } = splitArtistAndTitle(track.name, Array.isArray(track.singers) ? track.singers : []);
       groups.set(key, {
         key, title: title || item.trackKey || '未知歌曲', artistText,
-        added: [], removed: [], failures: [], ignored: false,
+        added: [], removed: [], failures: [], undone: [], retried: [], ignored: false,
       });
     }
     const song = groups.get(key);
     const playlist = item.listName || (item.listId ? `歌单 ${item.listId}` : '未知歌单');
-    if (item.status !== 'ok') {
-      const action = item.action === 'add' ? '新增' : '移出';
-      song.failures.push({ action, playlist, error: item.error });
+    const action = item.action === 'add' ? '新增' : '移出';
+    if (item.status === 'undone') {
+      song.undone.push(action + ' · ' + playlist);
+    } else if (item.status === 'retried') {
+      song.retried.push(action + ' · ' + playlist + (item.error ? '（原失败原因 · ' + item.error + '）' : ''));
+    } else if (item.status !== 'ok') {
+      song.failures.push({ id: item.id, action, playlist, error: item.error });
     } else if (item.action === 'add') {
       song.added.push(playlist);
     } else if (item.action === 'remove') {
@@ -4643,20 +4831,26 @@ function groupByTrack(items) {
       song.ignored = true;
     }
   }
-  return [...groups.values()];
+  return [...groups.values()].sort((a, b) => b.failures.length - a.failures.length);
 }
 
 function createRunDetails(ctx, db) {
   const { defineComponent, ref, computed, onMounted, h } = ctx.vue;
   return defineComponent({
     name: 'AiPlaylistSyncRunDetails',
-    props: { run: { type: Object, required: true } },
-    setup({ run }) {
+    props: {
+      run: { type: Object, required: true }, busy: Boolean, undoTrack: Function, retry: Function,
+    },
+    setup(props) {
+      const { run } = props;
       // 完成页已有本次执行结果，历史批次才需要读取 SQLite。
       const songs = ref(run.songs ?? null);
       const loadError = ref('');
       const query = ref('');
       const page = ref(0);
+      const failedOnly = ref(false);
+      const confirming = ref('');
+      const failureCount = computed(() => songs.value?.reduce((n, s) => n + s.failures.length, 0) || 0);
 
       const load = async () => {
         loadError.value = '';
@@ -4670,32 +4864,58 @@ function createRunDetails(ctx, db) {
 
       const matches = computed(() => {
         const keyword = query.value.trim().toLowerCase();
-        if (!keyword) return songs.value;
-        return songs.value.filter((s) =>
-          [s.title, s.artistText, ...s.added, ...s.removed, ...s.failures.map((f) => f.playlist)]
+        const entries = failedOnly.value ? songs.value.filter((s) => s.failures.length) : songs.value;
+        if (!keyword) return entries;
+        return entries.filter((s) =>
+          [s.title, s.artistText, ...s.added, ...s.removed, ...s.undone, ...s.retried, ...s.failures.map((f) => f.playlist)]
             .some((value) => value.toLowerCase().includes(keyword))
         );
       });
 
       const playlistName = (name) => run.songs ? name.replace(/^【AI】\s*/, '') || name : name;
-      const change = (label, tone, text) =>
+      const actionButton = (key, label, confirm, perform) => {
+        const pending = confirming.value === key;
+        return h('span', { class: 'aips-row-gap aips-item-action' }, [
+          h('button', {
+            type: 'button', class: ['aips-btn aips-btn-xs', pending ? 'aips-btn-primary' : ''],
+            disabled: props.busy,
+            onClick: () => {
+              if (!pending) { confirming.value = key; return; }
+              confirming.value = '';
+              return perform();
+            },
+          }, pending ? confirm : label),
+          pending ? h('button', {
+            type: 'button', class: 'aips-btn aips-btn-xs', onClick: () => { confirming.value = ''; },
+          }, '取消') : null,
+        ]);
+      };
+      const change = (label, tone, text, action = null) =>
         h('div', { class: 'aips-change' }, [
           h('span', { class: ['aips-badge', `aips-badge-${tone}`] }, label),
           h('span', null, text),
+          action,
         ]);
 
       const renderSong = (song) =>
-        h('li', { class: 'aips-change-song', key: song.key }, [
+        h('li', { class: ['aips-change-song', song.failures.length ? 'has-failures' : ''], key: song.key }, [
           h('div', null, [
             h('strong', null, song.title),
             song.artistText ? h('div', { class: 'aips-text-xs aips-muted aips-mt-2' }, song.artistText) : null,
+            props.undoTrack && (song.added.length || song.removed.length)
+              ? actionButton('undo:' + song.key, '撤销此曲', '确认撤销 ' + (song.added.length + song.removed.length) + ' 条',
+                  () => props.undoTrack(song.key))
+              : null,
           ]),
           h('div', null, [
             song.added.length ? change('新增', 'new', song.added.map(playlistName).join('、')) : null,
             song.removed.length ? change('移出', 'warn', song.removed.map(playlistName).join('、')) : null,
             song.ignored ? change('永久忽略', 'muted', '以后整理时跳过这首歌') : null,
+            song.undone.length ? change('已撤销', 'muted', song.undone.join('、')) : null,
+            song.retried.length ? change('重试成功', 'new', song.retried.join('、')) : null,
             ...song.failures.map((f) =>
-              change(`${f.action}失败`, 'danger', [playlistName(f.playlist), f.error].filter(Boolean).join(' · '))
+              change(`${f.action}失败`, 'danger', [playlistName(f.playlist), f.error].filter(Boolean).join(' · '),
+                props.retry && f.id ? actionButton('retry:' + f.id, '重试此项', '确认重试', () => props.retry(f.id)) : null)
             ),
           ]),
         ]);
@@ -4715,7 +4935,8 @@ function createRunDetails(ctx, db) {
         const hasIgnored = songs.value.some((song) => song.ignored);
         const ignoredCount = run.summary?.ignoredAdded || 0;
         return h('div', { class: 'aips-run-details' }, [
-          run.error ? h('div', { class: 'aips-text-danger' }, run.error) : null,
+          run.error ? h('div', { class: run.retried && !run.failed ? 'aips-muted' : 'aips-text-danger' }, '原批次提示 · ' + run.error) : null,
+          run.retried ? h('div', { class: 'aips-muted' }, '重试成功的改动保存在新的整理记录中，可在对应批次撤销。') : null,
           run.status === 'running' ? h('div', { class: 'aips-muted' }, '正在整理，完成后请刷新记录。') : null,
           ignoredCount && !hasIgnored
             ? h('div', { class: 'aips-muted' }, `永久忽略 ${ignoredCount} 首，旧记录未保存忽略的歌名。`)
@@ -4731,12 +4952,22 @@ function createRunDetails(ctx, db) {
                   'aria-label': '搜索歌曲、歌手或歌单',
                   value: query.value,
                   onInput: (event) => {
+                    confirming.value = '';
                     query.value = event.target.value;
                     page.value = 0;
                   },
                 }),
               ])
             : null,
+          failureCount.value ? h('div', { class: 'aips-row-gap' }, [
+            h('button', {
+              class: ['aips-btn aips-btn-xs', failedOnly.value ? 'aips-btn-primary' : ''],
+              'aria-pressed': failedOnly.value,
+              onClick: () => { failedOnly.value = !failedOnly.value; page.value = 0; confirming.value = ''; },
+            }, failedOnly.value ? '显示全部' : `只看失败（${failureCount.value} 条）`),
+            props.retry && failureCount.value > 1 && !query.value.trim()
+              ? actionButton('all', '重试本批失败项', `确认重试 ${failureCount.value} 条`, () => props.retry(null)) : null,
+          ]) : null,
           results.length
             ? h('ul', { class: 'aips-change-list' }, results.slice(start, start + PAGE_SIZE).map(renderSong))
             : songs.value.length
@@ -4809,17 +5040,58 @@ function createMainPage(ctx, service, { openSettings }) {
       const previewSubTab = ref('classify'); // 'classify' | 'cleanup'
       const organizeReport = ref(null);
       const historyRuns = ref([]);
+      const latestRun = ref(null);
+      const historyQuery = ref('');
+      const onlyFailed = ref(false);
+      const cursors = ref([]);
+      const hasNextPage = ref(false);
+      const historyLoading = ref(false);
+      const pageSize = 20;
+      let requestId = 0;
+      let searchTimer;
       const expandedRunId = ref(null);
       const historyRevision = ref(0);
       const reclassifyingKey = ref('');
 
       const refreshHistory = async () => {
+        clearTimeout(searchTimer);
+        const request = ++requestId;
+        historyLoading.value = true;
         try {
-          historyRuns.value = await service.db.getSyncRuns(20);
+          const filters = {
+            query: historyQuery.value, failedOnly: onlyFailed.value,
+            before: cursors.value[cursors.value.length - 1],
+          };
+          const runs = await service.db.getSyncRuns(pageSize + 1, filters);
+          if (request !== requestId) return;
+          historyRuns.value = runs.slice(0, pageSize);
+          hasNextPage.value = runs.length > pageSize;
+          if (!filters.before && !filters.query && !filters.failedOnly) latestRun.value = runs[0] || null;
           historyRevision.value++;
         } catch (err) {
-          ctx.toast.danger(`读取整理记录失败：${err?.message || String(err)}`);
+          if (request === requestId) ctx.toast.danger(`读取整理记录失败：${err?.message || String(err)}`);
+        } finally {
+          if (request === requestId) historyLoading.value = false;
         }
+      };
+
+      const searchHistory = (delayed = false) => {
+        clearTimeout(searchTimer);
+        requestId++;
+        expandedRunId.value = null;
+        cursors.value = [];
+        if (!delayed) return refreshHistory();
+        historyLoading.value = true;
+        searchTimer = setTimeout(refreshHistory, 220);
+      };
+
+      const turnPage = (forward) => {
+        expandedRunId.value = null;
+        if (forward) {
+          const { startedAt, runId } = historyRuns.value[historyRuns.value.length - 1];
+          cursors.value.push({ startedAt, runId });
+        } else cursors.value.pop();
+        return refreshHistory();
       };
 
       const loadInitial = async () => {
@@ -4959,7 +5231,6 @@ function createMainPage(ctx, service, { openSettings }) {
           const removed = songs.filter((s) => s.removed.length).length;
           const ignored = songs.filter((s) => s.ignored).length;
           const failed = res.failedAdds.length;
-          if (failed) songs.sort((a, b) => b.failures.length - a.failures.length);
           previewOpen.value = false;
           organizeReport.value = {
             runId: res.runId,
@@ -4984,27 +5255,42 @@ function createMainPage(ctx, service, { openSettings }) {
         }
       };
 
-      const handleRollback = async (runId) => {
+      const handleHistoryAction = async (runId, action, key = null) => {
+        if (busy.value) return;
+        const retry = action === 'retry';
         busy.value = true;
-        statusText.value = '正在撤销该批次操作...';
+        statusText.value = retry ? '正在核对最新歌单并重试失败项…' : '正在撤销歌单改动…';
         try {
-          const res = await service.rollbackRun(runId);
-          ctx.toast.success(`已撤销：恢复 ${res.restoredAdd} 首，移回 ${res.revertedRemove} 首`);
-          if (organizeReport.value?.runId === runId) {
-            organizeReport.value = null;
+          if (retry) {
+            const res = await service.retryFailed(runId, key);
+            const changed = res.actualAdd + res.actualRemove;
+            const message = (changed ? `重试成功 ${changed} 条` : '本次没有写入改动') +
+              (res.skipped ? `，已跳过 ${res.skipped} 条` : '') +
+              (res.failedAdds.length ? `，仍失败 ${res.failedAdds.length} 条` : '');
+            if (res.ok) ctx.toast.success(message);
+            else ctx.toast.warning(message);
+          } else {
+            const res = await service.rollbackRun(runId, key);
+            ctx.toast.success(`已撤销，恢复 ${res.restoredAdd} 条，移出 ${res.revertedRemove} 条`);
           }
-          await refreshHistory();
         } catch (err) {
-          ctx.toast.danger(`撤销失败：${err?.message || String(err)}`);
+          ctx.toast.danger(`${retry ? '重试' : '撤销'}未完成：${err?.message || String(err)}`);
         } finally {
+          // 部分完成也会改变可撤销的范围，丢弃旧预览并从数据库刷新状态。
+          if (organizeReport.value?.runId === runId) organizeReport.value = null;
+          snapshot.value = null;
+          previewOpen.value = false;
+          await refreshHistory();
           busy.value = false;
           statusText.value = '';
         }
       };
 
+      const handleRollback = (runId, key = null) => handleHistoryAction(runId, 'undo', key);
+
       // ---------- 极简主视图渲染 ----------
       const renderHomeView = () => {
-        const lastRun = historyRuns.value[0] || null;
+        const lastRun = latestRun.value;
         const rep = organizeReport.value;
 
         return h('div', { class: 'aips-home-wrap' }, [
@@ -5301,13 +5587,24 @@ function createMainPage(ctx, service, { openSettings }) {
       // ---------- 整理记录与一键撤销视图 ----------
       const renderHistoryRun = (run) => {
         const expanded = expandedRunId.value === run.runId;
-        const badge = run.status === 'completed' ? 'new' : run.status === 'error' ? 'danger' : 'warn';
+        const recovered = run.retried && !run.failed && run.status === 'partial';
+        const badge = recovered || run.status === 'completed' ? 'new' : run.status === 'error' ? 'danger' : 'warn';
+        const undoLabel = run.undone ? (run.undoable ? '部分撤销' : '已撤销') : '';
+        const canEdit = run.status !== 'running';
         return h('tbody', { key: run.runId }, [
           h('tr', { class: expanded ? 'aips-history-selected' : '' }, [
             h('td', { class: 'aips-text-xs' }, formatTime(run.startedAt)),
-            h('td', null, h('span', { class: ['aips-badge', `aips-badge-${badge}`] }, RUN_STATUS[run.status] || run.status)),
+            h('td', null, [
+              h('span', { class: ['aips-badge', `aips-badge-${badge}`] }, recovered ? '已重试' : RUN_STATUS[run.status] || run.status),
+              undoLabel ? h('div', { class: 'aips-muted aips-text-xs aips-mt-2' }, undoLabel) : null,
+            ]),
             h('td', null, String(run.likedCountAfter || run.likedCountBefore)),
-            h('td', null, `移出 ${run.actualRemove} / 新增 ${run.actualAdd}`),
+            h('td', null, [
+              run.summary?.retryOf ? h('span', { class: 'aips-muted aips-text-xs' }, '重试 · ') : null,
+              `移出 ${run.actualRemove} / 新增 ${run.actualAdd}`,
+              run.failed ? h('div', { class: 'aips-text-danger aips-text-xs' }, `失败 ${run.failed} 条`) : null,
+              run.retried ? h('div', { class: 'aips-text-xs aips-muted' }, `重试成功 ${run.retried} 条`) : null,
+            ]),
             h('td', null, [
               h('div', { class: 'aips-row-gap' }, [
                 h('button', {
@@ -5319,16 +5616,20 @@ function createMainPage(ctx, service, { openSettings }) {
                 h('button', {
                   type: 'button',
                   class: 'aips-btn aips-btn-xs',
-                  disabled: busy.value || (run.actualAdd === 0 && run.actualRemove === 0),
+                  disabled: busy.value || !canEdit || !run.undoable,
                   onClick: () => handleRollback(run.runId),
-                }, '撤销此批次'),
+                }, run.undone ? (run.undoable ? '撤销剩余' : '已撤销') : '撤销此批次'),
               ]),
             ]),
           ]),
           expanded
             ? h('tr', null, [
                 h('td', { colspan: 5, class: 'aips-history-detail' }, [
-                  h(RunDetails, { key: historyRevision.value, run }),
+                  h(RunDetails, {
+                    key: historyRevision.value, run, busy: busy.value,
+                    undoTrack: canEdit ? (key) => handleRollback(run.runId, key) : undefined,
+                    retry: canEdit ? (id) => handleHistoryAction(run.runId, 'retry', id) : undefined,
+                  }),
                 ]),
               ])
             : null,
@@ -5340,17 +5641,27 @@ function createMainPage(ctx, service, { openSettings }) {
           h('section', { class: 'aips-card' }, [
             h('div', { class: 'aips-card-header' }, [
               h('h3', { class: 'aips-title' }, '历史整理记录'),
-              h(
-                'button',
-                {
-                  class: 'aips-btn aips-btn-sm',
-                  onClick: refreshHistory,
-                },
-                '刷新'
-              ),
+              h('button', {
+                class: 'aips-btn aips-btn-sm', disabled: busy.value || historyLoading.value, onClick: refreshHistory,
+              }, '刷新'),
             ]),
+            h('div', { class: 'aips-row-gap aips-history-search' }, [
+              h('input', {
+                type: 'search', class: 'aips-input aips-input-sm', value: historyQuery.value,
+                'aria-label': '搜索全部整理记录', placeholder: '搜索歌名、歌手、歌单或日期',
+                onInput: (e) => { historyQuery.value = e.target.value; searchHistory(true); },
+                onKeydown: (e) => { if (e.key === 'Enter' && !e.isComposing) searchHistory(); },
+              }),
+              h('button', {
+                type: 'button', 'aria-pressed': onlyFailed.value,
+                class: ['aips-btn aips-btn-sm', onlyFailed.value ? 'aips-btn-primary' : ''],
+                onClick: () => { onlyFailed.value = !onlyFailed.value; return searchHistory(); },
+              }, '仅有失败项'),
+            ]),
+            busy.value || historyLoading.value
+              ? h('div', { class: 'aips-muted aips-text-xs', role: 'status' }, statusText.value || '正在读取记录…') : null,
             historyRuns.value.length === 0
-              ? h('p', { class: 'aips-muted aips-text-sm' }, '尚无整理记录。')
+              ? h('p', { class: 'aips-muted aips-text-sm' }, historyQuery.value || onlyFailed.value ? '没有匹配的记录。' : '尚无整理记录。')
               : h('table', { class: 'aips-table aips-history-table' }, [
                   h('thead', null, [
                     h('tr', null, [
@@ -5363,6 +5674,13 @@ function createMainPage(ctx, service, { openSettings }) {
                   ]),
                   ...historyRuns.value.map(renderHistoryRun),
                 ]),
+            cursors.value.length || hasNextPage.value ? h('div', { class: 'aips-row-gap aips-change-pages' }, [
+              h('button', { class: 'aips-btn aips-btn-xs', disabled: busy.value || historyLoading.value || !cursors.value.length,
+                onClick: () => turnPage(false) }, '较新记录'),
+              h('span', { class: 'aips-muted aips-text-xs' }, `第 ${cursors.value.length + 1} 页`),
+              h('button', { class: 'aips-btn aips-btn-xs', disabled: busy.value || historyLoading.value || !hasNextPage.value,
+                onClick: () => turnPage(true) }, '更早记录'),
+            ]) : null,
           ]),
         ]);
 
@@ -5382,6 +5700,11 @@ function createMainPage(ctx, service, { openSettings }) {
                   class: 'aips-btn aips-btn-sm',
                   onClick: () => {
                     viewMode.value = viewMode.value === 'home' ? 'history' : 'home';
+                    if (viewMode.value === 'home') {
+                      historyQuery.value = '';
+                      onlyFailed.value = false;
+                      searchHistory();
+                    }
                   },
                 },
                 viewMode.value === 'home' ? '整理记录' : '← 返回一键整理'

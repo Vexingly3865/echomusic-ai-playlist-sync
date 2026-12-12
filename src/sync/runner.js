@@ -67,7 +67,10 @@ export async function safeAddTracksToPlaylist({
 
     // 即使本轮发现顺序异常或下一轮请求中止，也先保存已经实读确认的增量。
     if (accepted.length || rejected.length) {
-      await onBatchProgress?.({ listName, addedSoFar: succeeded.length, total: tracksToAdd.length, accepted, rejected });
+      await onBatchProgress?.({
+        listName, addedSoFar: succeeded.length, total: tracksToAdd.length, accepted, rejected,
+        liveTracks: afterSnap.tracks,
+      });
     }
     if (!verifyRelativeOrderPreserved(beforeSnap.tracks, afterSnap.tracks).preserved) {
       throw new Error(`歌单『${listName}』原有曲目相对顺序发生异常变化，已安全停止写入`);
@@ -149,6 +152,10 @@ export async function executeSyncPlan({
 
   const signal = taskHandle.signal;
   const runItemsLog = [];
+  const context = { userId: plan.userId, retryOf: plan.retryOf };
+  const retryIds = new Map((plan.retryItems || []).map((row) => [
+    [row.action, row.listId, row.trackKey].join(':'), row.id,
+  ]));
   let savedThrough = 0;
   let actualRemove = 0;
   let actualAdd = 0;
@@ -159,10 +166,13 @@ export async function executeSyncPlan({
   // 每次只提交未保存的明细，异常收尾时不会重复写入已经成功的批次。
   const saveProgress = async () => {
     // 数据库每 400 条语句分事务，留一条语句在同一事务中更新批次计数。
-    const itemLimit = 399;
+    const itemLimit = plan.retryOf ? 199 : 399;
     while (savedThrough < runItemsLog.length) {
       const rows = runItemsLog.slice(savedThrough, savedThrough + itemLimit);
-      await db.appendSyncRunItems(rows, { updateCounts: true });
+      if (plan.retryOf) {
+        for (const row of rows) row.retryItemId = retryIds.get([row.action, row.listId, row.trackKey].join(':'));
+      }
+      await db.appendSyncRunItems(rows, { updateCounts: true, retryOf: plan.retryOf });
       savedThrough += rows.length;
     }
   };
@@ -185,7 +195,7 @@ export async function executeSyncPlan({
       likedCountBefore: plan.likedCountBefore || 0,
       plannedRemove: plannedRemoveCount,
       plannedAdd: plannedAddCount,
-      summary: { playlists: involvedListIds.length },
+      summary: { ...context, playlists: involvedListIds.length },
     });
     // 0. 写入永久忽略清单（立即本地持久化）
     for (const ign of plan.ignoreEntries || []) {
@@ -285,7 +295,7 @@ export async function executeSyncPlan({
               listId,
               listName: group.listName,
               trackKey: c.track.trackKey,
-              track: c.track,
+              track: { ...c.track, reasonType: c.reasonType },
               status: 'failed',
               error: err?.message || String(err),
             });
@@ -319,12 +329,15 @@ export async function executeSyncPlan({
         likedKeySet,
         settings,
         signal,
-        onBatchProgress: async ({ accepted, rejected, addedSoFar, total }) => {
+        onBatchProgress: async ({ accepted, rejected, addedSoFar, total, liveTracks }) => {
           actualAdd += accepted.length;
           completedOps += accepted.length + rejected.length;
           const base = { runId, action: 'add', listId, listName: group.listName };
           for (const track of accepted) {
-            runItemsLog.push({ ...base, trackKey: track.trackKey, track, status: 'ok', error: '' });
+            // 新增后的目标歌单 fileId 和红心歌单中的 fileId 可以不同。以后只撤销当时那条记录。
+            const matching = liveTracks.filter((t) => t.trackKey === track.trackKey);
+            const addedFileId = matching.length === 1 ? matching[0].fileId : null;
+            runItemsLog.push({ ...base, trackKey: track.trackKey, track: { ...track, addedFileId }, status: 'ok', error: '' });
           }
           for (const { track, error } of rejected) {
             failedAdds.push({ listName: group.listName, track, error });
@@ -368,6 +381,7 @@ export async function executeSyncPlan({
 
     const finalStatus = failedAdds.length > 0 ? 'partial' : 'completed';
     const summary = {
+      ...context,
       actualRemove,
       actualAdd,
       failedAddCount: failedAdds.length,
@@ -400,7 +414,7 @@ export async function executeSyncPlan({
       likedCountAfter: likedCountBefore,
       actualRemove,
       actualAdd,
-      summary: { actualRemove, actualAdd },
+      summary: { ...context, actualRemove, actualAdd },
       error: err?.message || String(err),
     }).catch(() => {});
 
@@ -415,16 +429,19 @@ export async function executeSyncPlan({
 /**
  * 按批次一键恢复误操作（反向执行：把该批次 remove 的加回去、add 的移除掉）
  */
-export async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings }) {
+export async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings, trackKey = null }) {
+  const { summary, status } = await db.getSyncRunContext(runId);
+  if (status === 'running') throw new Error('该批次还在执行中');
   const items = await db.getSyncRunItems(runId);
-  const okItems = items.filter((i) => i.status === 'ok' && (i.action === 'add' || i.action === 'remove'));
+  const okItems = items.filter((i) => (trackKey === null || i.trackKey === trackKey) &&
+    i.status === 'ok' && (i.action === 'add' || i.action === 'remove'));
   if (okItems.length === 0) {
     throw new Error('该同步批次没有可回滚的成功记录');
   }
 
   const taskHandle = ctx.tasks.register({
     id: `ai-rollback:${runId}:${Date.now()}`,
-    title: '回滚历史同步批次',
+    title: trackKey === null ? '撤销历史整理批次' : '撤销单曲改动',
     subtitle: `准备反向处理 ${okItems.length} 条记录...`,
     status: 'running',
     progress: 0,
@@ -439,51 +456,69 @@ export async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings })
   const maxMs = Number(settings.throttleMaxMs ?? 600);
 
   try {
-    await db.invalidatePlaylists?.(okItems.map((item) => item.listId));
-    // 1. 反向恢复原 remove -> 重新 add 回对应歌单
-    const toRestoreByList = new Map();
-    const toUndoAddByList = new Map();
+    const userId = await kugouClient.getCurrentUserId(signal);
+    if (summary.userId && String(summary.userId) !== String(userId)) throw new Error('请切回整理时的酷狗账号');
+    const catalog = await kugouClient.getAllUserPlaylists(signal);
+    const { aiPlaylists } = kugouClient.classifyOwnedPlaylists(catalog, userId, settings.prefix);
+    const owned = new Set(aiPlaylists.map((list) => list.listId));
+    if (okItems.some((it) => !owned.has(it.listId))) throw new Error('原歌单已不在当前账号的 AI 歌单中，已停止撤销');
+    await db.invalidatePlaylists(okItems.map((item) => item.listId));
+    const toRestore = new Map();
+    const toRemove = new Map();
     for (const it of okItems) {
-      if (it.action === 'remove') {
-        if (!toRestoreByList.has(it.listId)) toRestoreByList.set(it.listId, { listName: it.listName, tracks: [] });
-        toRestoreByList.get(it.listId).tracks.push(it.track);
-      } else if (it.action === 'add') {
-        if (!toUndoAddByList.has(it.listId)) toUndoAddByList.set(it.listId, { listName: it.listName, tracks: [] });
-        toUndoAddByList.get(it.listId).tracks.push(it.track);
-      }
+      const groups = it.action === 'remove' ? toRestore : toRemove;
+      if (!groups.has(it.listId)) groups.set(it.listId, []);
+      groups.get(it.listId).push(it);
     }
 
-    for (const [listId, group] of toRestoreByList) {
-      if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
-      const { succeeded, failed } = await safeAddTracksToPlaylist({
-        kugouClient,
-        listId,
-        listName: group.listName,
-        tracksToAdd: group.tracks,
-        likedKeySet: null, // 回滚原被删曲目时不限制红心
-        settings,
-        signal,
+    // 先恢复原移出项。每轮实读成功后即记录进度，中断后不再反向处理已恢复的项。
+    for (const [listId, rows] of toRestore) {
+      const listName = rows[0].listName;
+      const pending = new Set(rows);
+      const { failed } = await safeAddTracksToPlaylist({
+        kugouClient, listId, listName, tracksToAdd: rows.map((row) => row.track),
+        likedKeySet: null, settings, signal,
+        onBatchProgress: async ({ accepted, rejected }) => {
+          const done = [];
+          for (const row of pending) {
+            if (accepted.includes(row.track)) done.push(row);
+            else if (!rejected.some((r) => r.track === row.track)) continue;
+            pending.delete(row);
+          }
+          restoredAdd += accepted.length;
+          if (done.length) await db.markUndone(runId, done);
+        },
       });
-      restoredAdd += succeeded.length;
+      // 被去重跳过的曲目在云端已存在。
+      if (pending.size) await db.markUndone(runId, [...pending]);
       if (failed.length) {
-        throw new Error(`撤销未完成，已恢复 ${restoredAdd} 首。歌单『${group.listName}』有 ${failed.length} 首未能加回，已停止后续操作。${failed[0].error}`);
+        throw new Error(`撤销未完成，已恢复 ${restoredAdd} 首。歌单『${listName}』有 ${failed.length} 首未能加回，已停止后续操作。${failed[0].error}`);
       }
     }
 
-    // 2. 反向撤销原 add -> 从对应歌单删掉对应曲目
-    for (const [listId, group] of toUndoAddByList) {
+    // 只移除原批次新增的同一版本。多个匹配项无法区分时保留原状。
+    for (const [listId, rows] of toRemove) {
       if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
-      const livePl = await kugouClient.readPlaylistTracks(listId, group.listName, signal);
-      const targetKeySet = buildMatchKeySet(group.tracks);
-      const fileIdsToDel = livePl.tracks
-        .filter((t) => hasTrackMatch(t, targetKeySet))
-        .map((t) => t.fileId);
-
-      for (let i = 0; i < fileIdsToDel.length; i += 40) {
-        const chunk = fileIdsToDel.slice(i, i + 40);
-        await kugouClient.deleteTracksRaw(listId, chunk, signal);
-        revertedRemove += chunk.length;
-        if (i + 40 < fileIdsToDel.length) await sleepAbortable(randomJitter(minMs, maxMs), signal);
+      const live = await kugouClient.readPlaylistTracks(listId, rows[0].listName, signal);
+      const targets = [];
+      const absent = [];
+      for (const row of rows) {
+        const matches = live.tracks.filter((t) => t.trackKey === row.trackKey &&
+          (!row.track.addedFileId || row.track.addedFileId === t.fileId));
+        if (matches.length > 1 || (matches.length === 1 && !matches[0].fileId)) {
+          throw new Error('无法唯一确定待移出的曲目，已停止撤销');
+        }
+        if (matches.length) targets.push({ row, fileId: matches[0].fileId });
+        else absent.push(row);
+      }
+      if (absent.length) await db.markUndone(runId, absent);
+      for (let i = 0; i < targets.length; i += 40) {
+        const chunk = targets.slice(i, i + 40);
+        const files = [...new Set(chunk.map((target) => target.fileId))];
+        await kugouClient.deleteTracksRaw(listId, files, signal);
+        await db.markUndone(runId, chunk.map((target) => target.row));
+        revertedRemove += files.length;
+        if (i + 40 < targets.length) await sleepAbortable(randomJitter(minMs, maxMs), signal);
       }
     }
 

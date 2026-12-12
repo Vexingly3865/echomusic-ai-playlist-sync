@@ -1042,6 +1042,18 @@
 .aips-report-warnings summary { cursor: pointer; }
 
 /* 整理记录 */
+.aips-history-search { margin-bottom: 12px; }
+.aips-history-search .aips-input { flex: 1 1 210px; min-width: 0; max-width: 370px; }
+.aips-history-table .aips-change { flex-wrap: wrap; gap: 4px 8px; }
+.aips-history-table .aips-change > span:nth-child(2) { flex: 1 1 92px; min-width: 0; }
+.aips-history-table .aips-change-song > div:first-child .aips-item-action { margin-top: 6px; }
+.aips-change-song.has-failures {
+  padding-inline: 10px;
+  border-left: 3px solid var(--aips-danger);
+  background: color-mix(in srgb, var(--aips-danger) 5%, transparent);
+}
+.aips-item-action { gap: 5px; }
+.aips-history-table + .aips-change-pages { margin-top: 12px; }
 .aips-history-table .aips-btn,
 .aips-history-table .aips-badge {
   white-space: nowrap;

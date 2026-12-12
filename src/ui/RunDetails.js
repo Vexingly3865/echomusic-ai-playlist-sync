@@ -12,14 +12,18 @@ export function groupByTrack(items) {
       const { title, artistText } = splitArtistAndTitle(track.name, Array.isArray(track.singers) ? track.singers : []);
       groups.set(key, {
         key, title: title || item.trackKey || '未知歌曲', artistText,
-        added: [], removed: [], failures: [], ignored: false,
+        added: [], removed: [], failures: [], undone: [], retried: [], ignored: false,
       });
     }
     const song = groups.get(key);
     const playlist = item.listName || (item.listId ? `歌单 ${item.listId}` : '未知歌单');
-    if (item.status !== 'ok') {
-      const action = item.action === 'add' ? '新增' : '移出';
-      song.failures.push({ action, playlist, error: item.error });
+    const action = item.action === 'add' ? '新增' : '移出';
+    if (item.status === 'undone') {
+      song.undone.push(action + ' · ' + playlist);
+    } else if (item.status === 'retried') {
+      song.retried.push(action + ' · ' + playlist + (item.error ? '（原失败原因 · ' + item.error + '）' : ''));
+    } else if (item.status !== 'ok') {
+      song.failures.push({ id: item.id, action, playlist, error: item.error });
     } else if (item.action === 'add') {
       song.added.push(playlist);
     } else if (item.action === 'remove') {
@@ -28,20 +32,26 @@ export function groupByTrack(items) {
       song.ignored = true;
     }
   }
-  return [...groups.values()];
+  return [...groups.values()].sort((a, b) => b.failures.length - a.failures.length);
 }
 
 export function createRunDetails(ctx, db) {
   const { defineComponent, ref, computed, onMounted, h } = ctx.vue;
   return defineComponent({
     name: 'AiPlaylistSyncRunDetails',
-    props: { run: { type: Object, required: true } },
-    setup({ run }) {
+    props: {
+      run: { type: Object, required: true }, busy: Boolean, undoTrack: Function, retry: Function,
+    },
+    setup(props) {
+      const { run } = props;
       // 完成页已有本次执行结果，历史批次才需要读取 SQLite。
       const songs = ref(run.songs ?? null);
       const loadError = ref('');
       const query = ref('');
       const page = ref(0);
+      const failedOnly = ref(false);
+      const confirming = ref('');
+      const failureCount = computed(() => songs.value?.reduce((n, s) => n + s.failures.length, 0) || 0);
 
       const load = async () => {
         loadError.value = '';
@@ -55,32 +65,58 @@ export function createRunDetails(ctx, db) {
 
       const matches = computed(() => {
         const keyword = query.value.trim().toLowerCase();
-        if (!keyword) return songs.value;
-        return songs.value.filter((s) =>
-          [s.title, s.artistText, ...s.added, ...s.removed, ...s.failures.map((f) => f.playlist)]
+        const entries = failedOnly.value ? songs.value.filter((s) => s.failures.length) : songs.value;
+        if (!keyword) return entries;
+        return entries.filter((s) =>
+          [s.title, s.artistText, ...s.added, ...s.removed, ...s.undone, ...s.retried, ...s.failures.map((f) => f.playlist)]
             .some((value) => value.toLowerCase().includes(keyword))
         );
       });
 
       const playlistName = (name) => run.songs ? name.replace(/^【AI】\s*/, '') || name : name;
-      const change = (label, tone, text) =>
+      const actionButton = (key, label, confirm, perform) => {
+        const pending = confirming.value === key;
+        return h('span', { class: 'aips-row-gap aips-item-action' }, [
+          h('button', {
+            type: 'button', class: ['aips-btn aips-btn-xs', pending ? 'aips-btn-primary' : ''],
+            disabled: props.busy,
+            onClick: () => {
+              if (!pending) { confirming.value = key; return; }
+              confirming.value = '';
+              return perform();
+            },
+          }, pending ? confirm : label),
+          pending ? h('button', {
+            type: 'button', class: 'aips-btn aips-btn-xs', onClick: () => { confirming.value = ''; },
+          }, '取消') : null,
+        ]);
+      };
+      const change = (label, tone, text, action = null) =>
         h('div', { class: 'aips-change' }, [
           h('span', { class: ['aips-badge', `aips-badge-${tone}`] }, label),
           h('span', null, text),
+          action,
         ]);
 
       const renderSong = (song) =>
-        h('li', { class: 'aips-change-song', key: song.key }, [
+        h('li', { class: ['aips-change-song', song.failures.length ? 'has-failures' : ''], key: song.key }, [
           h('div', null, [
             h('strong', null, song.title),
             song.artistText ? h('div', { class: 'aips-text-xs aips-muted aips-mt-2' }, song.artistText) : null,
+            props.undoTrack && (song.added.length || song.removed.length)
+              ? actionButton('undo:' + song.key, '撤销此曲', '确认撤销 ' + (song.added.length + song.removed.length) + ' 条',
+                  () => props.undoTrack(song.key))
+              : null,
           ]),
           h('div', null, [
             song.added.length ? change('新增', 'new', song.added.map(playlistName).join('、')) : null,
             song.removed.length ? change('移出', 'warn', song.removed.map(playlistName).join('、')) : null,
             song.ignored ? change('永久忽略', 'muted', '以后整理时跳过这首歌') : null,
+            song.undone.length ? change('已撤销', 'muted', song.undone.join('、')) : null,
+            song.retried.length ? change('重试成功', 'new', song.retried.join('、')) : null,
             ...song.failures.map((f) =>
-              change(`${f.action}失败`, 'danger', [playlistName(f.playlist), f.error].filter(Boolean).join(' · '))
+              change(`${f.action}失败`, 'danger', [playlistName(f.playlist), f.error].filter(Boolean).join(' · '),
+                props.retry && f.id ? actionButton('retry:' + f.id, '重试此项', '确认重试', () => props.retry(f.id)) : null)
             ),
           ]),
         ]);
@@ -100,7 +136,8 @@ export function createRunDetails(ctx, db) {
         const hasIgnored = songs.value.some((song) => song.ignored);
         const ignoredCount = run.summary?.ignoredAdded || 0;
         return h('div', { class: 'aips-run-details' }, [
-          run.error ? h('div', { class: 'aips-text-danger' }, run.error) : null,
+          run.error ? h('div', { class: run.retried && !run.failed ? 'aips-muted' : 'aips-text-danger' }, '原批次提示 · ' + run.error) : null,
+          run.retried ? h('div', { class: 'aips-muted' }, '重试成功的改动保存在新的整理记录中，可在对应批次撤销。') : null,
           run.status === 'running' ? h('div', { class: 'aips-muted' }, '正在整理，完成后请刷新记录。') : null,
           ignoredCount && !hasIgnored
             ? h('div', { class: 'aips-muted' }, `永久忽略 ${ignoredCount} 首，旧记录未保存忽略的歌名。`)
@@ -116,12 +153,22 @@ export function createRunDetails(ctx, db) {
                   'aria-label': '搜索歌曲、歌手或歌单',
                   value: query.value,
                   onInput: (event) => {
+                    confirming.value = '';
                     query.value = event.target.value;
                     page.value = 0;
                   },
                 }),
               ])
             : null,
+          failureCount.value ? h('div', { class: 'aips-row-gap' }, [
+            h('button', {
+              class: ['aips-btn aips-btn-xs', failedOnly.value ? 'aips-btn-primary' : ''],
+              'aria-pressed': failedOnly.value,
+              onClick: () => { failedOnly.value = !failedOnly.value; page.value = 0; confirming.value = ''; },
+            }, failedOnly.value ? '显示全部' : `只看失败（${failureCount.value} 条）`),
+            props.retry && failureCount.value > 1 && !query.value.trim()
+              ? actionButton('all', '重试本批失败项', `确认重试 ${failureCount.value} 条`, () => props.retry(null)) : null,
+          ]) : null,
           results.length
             ? h('ul', { class: 'aips-change-list' }, results.slice(start, start + PAGE_SIZE).map(renderSong))
             : songs.value.length

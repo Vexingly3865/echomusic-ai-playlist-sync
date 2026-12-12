@@ -8,6 +8,7 @@ import { buildTrainingDataset, LocalPlaylistModel } from './classifier/localMode
 import { ClassificationOrchestrator } from './classifier/index.js';
 import { LlmClient } from './classifier/llmClient.js';
 import { executeSyncPlan, rollbackSyncRun } from './sync/runner.js';
+import { buildRetryPlan } from './sync/retry.js';
 import { ConfigSync } from './sync/config.js';
 
 export class AiPlaylistSyncService {
@@ -66,25 +67,11 @@ export class AiPlaylistSyncService {
     }));
   }
 
-  /**
-   * 只读扫描，完整模式跳过歌单与大模型推荐缓存：
-   * 1. 拉取用户歌单与全部『我喜欢』/『【AI】』歌单曲目（校验 list_ver 一致性）
-   * 2. 合并/初始化本地歌单画像（维度分组、独占开关、语义描述、置顶代表曲）
-   * 3. 提取曲目特征（可选增量补齐专辑简介缓存）并用已分类歌曲训练本地模型
-   * 4. 计算多维度 + 独占互斥 + 永久忽略 Diff
-   * 5. 按所选模式（cloud / local）运行分类推荐
-   */
-  async scanAndPreview(onStatus = null, signal = null, { full = false } = {}) {
-    const settings = await this.db.getSettings();
-    this.kugou.updateSettings(settings);
-
-    const report = (msg) => {
-      if (onStatus) onStatus(msg);
-    };
-
+  async readLibrary(settings, { full = false, signal = null, report = () => {}, expectedUser = null } = {}) {
     report('正在验证酷狗登录态并拉取歌单目录...');
     const { userId, liked, aiPlaylists, otherOwned } = await this.getPlaylistCatalog(settings.prefix, signal);
 
+    if (expectedUser && String(expectedUser) !== String(userId)) throw new Error('请切回整理时的酷狗账号');
     report(`正在分页读取『我喜欢』(${liked.count} 首) 与 ${aiPlaylists.length} 张【AI】歌单...`);
     const cache = new ScanCache(this.db, userId, full);
     const likedData = await cache.playlist(this.kugou, liked, signal);
@@ -107,7 +94,7 @@ export class AiPlaylistSyncService {
       settings.playlistGroups,
       settings.playlistRules
     );
-    const ignoredTracks = await this.db.getIgnoredTracks();
+    const ignoredTracks = await this.db.getIgnoredTracks(true);
     const lastLikedCount = await this.db.getLastLikedCount();
 
     // 精确 Diff
@@ -120,6 +107,28 @@ export class AiPlaylistSyncService {
       lastLikedCount,
       settings,
     });
+
+    return { userId, liked, otherOwned, likedData, aiLoaded, profiles, ignoredTracks, diff, cache };
+  }
+
+  /**
+   * 只读扫描，完整模式跳过歌单与大模型推荐缓存：
+   * 1. 拉取用户歌单与全部『我喜欢』/『【AI】』歌单曲目（校验 list_ver 一致性）
+   * 2. 合并/初始化本地歌单画像（维度分组、独占开关、语义描述、置顶代表曲）
+   * 3. 提取曲目特征（可选增量补齐专辑简介缓存）并用已分类歌曲训练本地模型
+   * 4. 计算多维度 + 独占互斥 + 永久忽略 Diff
+   * 5. 按所选模式（cloud / local）运行分类推荐
+   */
+  async scanAndPreview(onStatus = null, signal = null, { full = false } = {}) {
+    const settings = await this.db.getSettings();
+    this.kugou.updateSettings(settings);
+
+    const report = (msg) => {
+      if (onStatus) onStatus(msg);
+    };
+
+    const { userId, liked, otherOwned, likedData, aiLoaded, profiles, ignoredTracks, diff, cache } =
+      await this.readLibrary(settings, { full, signal, report });
 
     let classifyResult = { predictions: [], warnings: [], llmUsedCount: 0, effectiveMode: settings.classifierMode };
     const featureMap = new Map();
@@ -306,7 +315,21 @@ export class AiPlaylistSyncService {
   /**
    * 确认并提交后台同步任务
    */
+  async withSyncLock(operation) {
+    if (this.syncBusy) throw new Error('已有歌单操作正在进行，请稍后再试');
+    this.syncBusy = true;
+    try {
+      return await operation();
+    } finally {
+      this.syncBusy = false;
+    }
+  }
+
   async runConfirmedSync(onNavigateDetail = null) {
+    return this.withSyncLock(() => this.executePreview(onNavigateDetail));
+  }
+
+  async executePreview(onNavigateDetail) {
     if (!this.lastSnapshot) throw new Error('请先执行扫描并预览');
     const snap = this.lastSnapshot;
     const settings = await this.db.getSettings();
@@ -381,16 +404,42 @@ export class AiPlaylistSyncService {
     }
   }
 
-  // ---------- 批次撤销 ----------
+  // ---------- 整理记录 ----------
+  async rollbackRun(runId, trackKey = null) {
+    return this.withSyncLock(async () => {
+      const settings = await this.db.getSettings();
+      this.kugou.updateSettings(settings);
+      this.lastSnapshot = null;
+      return rollbackSyncRun({
+        ctx: this.ctx, db: this.db, kugouClient: this.kugou, runId, settings, trackKey,
+      });
+    });
+  }
 
-  async rollbackRun(runId) {
-    const settings = await this.db.getSettings();
-    return rollbackSyncRun({
-      ctx: this.ctx,
-      db: this.db,
-      kugouClient: this.kugou,
-      runId,
-      settings,
+  async retryFailed(runId, itemId = null) {
+    return this.withSyncLock(async () => {
+      const { summary, status } = await this.db.getSyncRunContext(runId);
+      if (!status || status === 'running') throw new Error('请在整理结束后重试');
+      const rows = (await this.db.getSyncRunItems(runId)).filter((row) =>
+        row.status === 'failed' && (itemId === null || row.id === itemId));
+      if (!rows.length) throw new Error('没有需要重试的失败记录');
+      const settings = await this.db.getSettings(true);
+      this.kugou.updateSettings(settings);
+      const library = await this.readLibrary(settings, { full: true, expectedUser: summary.userId });
+      const plan = buildRetryPlan({
+        runId, rows, library, albumCache: await this.db.getAlbumCacheMap(), playlistStore: this.ctx.stores?.playlist,
+      });
+      if (!plan.retryItems.length) {
+        throw new Error(library.diff.circuitBreaker.tripped && rows.some((row) => row.action === 'remove')
+          ? library.diff.circuitBreaker.reason
+          : '红心、歌单或分类规则已变化，没有仍需执行的操作。请重新扫描核对。');
+      }
+      this.lastSnapshot = null;
+      const result = await executeSyncPlan({
+        ctx: this.ctx, db: this.db, kugouClient: this.kugou, plan, profiles: library.profiles, settings,
+      });
+      const skipped = rows.length - result.items.length;
+      return { ...result, skipped, ok: result.ok && !skipped };
     });
   }
 }

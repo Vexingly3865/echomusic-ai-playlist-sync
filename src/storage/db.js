@@ -117,6 +117,7 @@ CREATE TABLE IF NOT EXISTS sync_run_items (
   created_at INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_sync_runs_time ON sync_runs(started_at DESC, run_id DESC);
 CREATE INDEX IF NOT EXISTS idx_sync_run_items_run_id ON sync_run_items(run_id);
 CREATE INDEX IF NOT EXISTS idx_user_feedback_track_key ON user_feedback(track_key);
 `;
@@ -723,7 +724,7 @@ export class PluginDatabase {
     if (!result?.ok) throw new Error('保存整理结果失败，请检查本机存储');
   }
 
-  async appendSyncRunItems(items, { updateCounts = false } = {}) {
+  async appendSyncRunItems(items, { updateCounts = false, retryOf = null } = {}) {
     if (!items.length) return;
     const now = Date.now();
     const stmts = items.map((item) => ({
@@ -741,6 +742,17 @@ export class PluginDatabase {
         now,
       ],
     }));
+    // 新批次的实际成功明细和原批次的重试状态同事务提交。
+    if (retryOf) {
+      for (const item of items) {
+        if (item.status !== 'ok' || !item.retryItemId) continue;
+        stmts.push({
+          sql: `UPDATE sync_run_items SET status = 'retried'
+                WHERE id = ? AND run_id = ? AND status = 'failed' AND action = ? AND list_id = ? AND track_key = ?`,
+          params: [item.retryItemId, retryOf, item.action, item.listId, item.trackKey],
+        });
+      }
+    }
     if (updateCounts) {
       // 计数和变动明细一起提交，任务中途退出也能在历史页找到可撤销项。
       const count = (action) => items.filter((i) => i.action === action && i.status === 'ok').length;
@@ -752,15 +764,54 @@ export class PluginDatabase {
     await this._execTxChunked(stmts);
   }
 
-  async getSyncRuns(limit = 30) {
+  async markUndone(runId, items) {
+    await this._execTxChunked(items.map(({ id }) => ({
+      sql: "UPDATE sync_run_items SET status = 'undone' WHERE run_id = ? AND id = ? AND status = 'ok' AND action IN ('add', 'remove')",
+      params: [runId, id],
+    })));
+  }
+
+  async getSyncRunContext(runId) {
     await this._ensureOpen();
-    const res = await this.db.all('SELECT * FROM sync_runs ORDER BY started_at DESC', [], { limit });
+    const res = await this.db.get('SELECT status, summary_json FROM sync_runs WHERE run_id = ?', [runId]);
+    if (!res?.ok) throw new Error('无法核对整理批次');
+    return { status: res.row?.status, summary: safeParse(res.row?.summary_json, {}) };
+  }
+
+  async getSyncRuns(limit = 30, { query = '', before = null, failedOnly = false } = {}) {
+    await this._ensureOpen();
+    const where = [];
+    const params = [];
+    if (before) {
+      where.push('(r.started_at < ? OR (r.started_at = ? AND r.run_id < ?))');
+      params.push(before.startedAt, before.startedAt, before.runId);
+    }
+    const term = query.trim().toLowerCase();
+    if (term) {
+      where.push(`(instr(lower(r.run_id), ?) > 0 OR instr(datetime(r.started_at / 1000, 'unixepoch', 'localtime'), ?) > 0
+        OR EXISTS (SELECT 1 FROM sync_run_items x WHERE x.run_id = r.run_id AND
+          (instr(lower(x.list_name), ?) > 0 OR instr(lower(x.track_json), ?) > 0)))`);
+      params.push(term, term, term, term);
+    }
+    const res = await this.db.all(`SELECT r.*,
+        COUNT(CASE WHEN i.status = 'ok' AND i.action IN ('add','remove') THEN 1 END) AS undoable,
+        COUNT(CASE WHEN i.status = 'undone' THEN 1 END) AS undone,
+        COUNT(CASE WHEN i.status = 'failed' THEN 1 END) AS failed,
+        COUNT(CASE WHEN i.status = 'retried' THEN 1 END) AS retried
+      FROM sync_runs r LEFT JOIN sync_run_items i ON i.run_id = r.run_id
+      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      GROUP BY r.run_id ${failedOnly ? 'HAVING failed > 0' : ''}
+      ORDER BY r.started_at DESC, r.run_id DESC`, params, { limit });
     if (!res?.ok) throw new Error(res?.error || '无法读取整理记录');
     return res.rows.map((r) => ({
       runId: r.run_id,
       startedAt: Number(r.started_at),
       finishedAt: Number(r.finished_at),
       status: r.status,
+      undoable: Number(r.undoable ?? (r.actual_add || 0) + (r.actual_remove || 0)),
+      undone: Number(r.undone || 0),
+      failed: Number(r.failed || 0),
+      retried: Number(r.retried || 0),
       likedCountBefore: Number(r.liked_count_before),
       likedCountAfter: Number(r.liked_count_after),
       plannedRemove: Number(r.planned_remove),
