@@ -3,11 +3,11 @@ import { splitArtistAndTitle } from '../classifier/features.js';
 const PAGE_SIZE = 10;
 
 // 使用整理当时的曲目和歌单快照，避免歌单改名或移动曲目后改变历史记录。
-function groupByTrack(items) {
+export function groupByTrack(items) {
   const groups = new Map();
-  for (const item of items) {
+  for (const [index, item] of items.entries()) {
     const track = item.track || {};
-    const key = item.trackKey || track.trackKey || `row:${item.id}`;
+    const key = item.trackKey || track.trackKey || `row:${item.id ?? index}`;
     if (!groups.has(key)) {
       const { title, artistText } = splitArtistAndTitle(track.name, Array.isArray(track.singers) ? track.singers : []);
       groups.set(key, {
@@ -37,7 +37,8 @@ export function createRunDetails(ctx, db) {
     name: 'AiPlaylistSyncRunDetails',
     props: { run: { type: Object, required: true } },
     setup({ run }) {
-      const songs = ref(null);
+      // 完成页已有本次执行结果，历史批次才需要读取 SQLite。
+      const songs = ref(run.songs ?? null);
       const loadError = ref('');
       const query = ref('');
       const page = ref(0);
@@ -50,7 +51,7 @@ export function createRunDetails(ctx, db) {
           loadError.value = err?.message || String(err);
         }
       };
-      onMounted(load);
+      if (!songs.value) onMounted(load);
 
       const matches = computed(() => {
         const keyword = query.value.trim().toLowerCase();
@@ -61,6 +62,7 @@ export function createRunDetails(ctx, db) {
         );
       });
 
+      const playlistName = (name) => run.songs ? name.replace(/^【AI】\s*/, '') || name : name;
       const change = (label, tone, text) =>
         h('div', { class: 'aips-change' }, [
           h('span', { class: ['aips-badge', `aips-badge-${tone}`] }, label),
@@ -74,11 +76,11 @@ export function createRunDetails(ctx, db) {
             song.artistText ? h('div', { class: 'aips-text-xs aips-muted aips-mt-2' }, song.artistText) : null,
           ]),
           h('div', null, [
-            song.added.length ? change('新增', 'new', song.added.join('、')) : null,
-            song.removed.length ? change('移出', 'warn', song.removed.join('、')) : null,
+            song.added.length ? change('新增', 'new', song.added.map(playlistName).join('、')) : null,
+            song.removed.length ? change('移出', 'warn', song.removed.map(playlistName).join('、')) : null,
             song.ignored ? change('永久忽略', 'muted', '以后整理时跳过这首歌') : null,
             ...song.failures.map((f) =>
-              change(`${f.action}失败`, 'danger', [f.playlist, f.error].filter(Boolean).join(' · '))
+              change(`${f.action}失败`, 'danger', [playlistName(f.playlist), f.error].filter(Boolean).join(' · '))
             ),
           ]),
         ]);

@@ -866,7 +866,11 @@
 
 /* 极简一键整理主视图 */
 .aips-home-wrap {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
   max-width: 860px;
+  container-type: inline-size;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -917,9 +921,77 @@
   border-radius: 10px;
 }
 
-.aips-report-ok {
-  border-color: color-mix(in srgb, var(--aips-primary) 40%, var(--aips-border));
+/* 本次整理结果 */
+.aips-report {
+  min-width: 0;
+  padding: 16px 20px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
 }
+
+.aips-report-header, .aips-report-summary, .aips-report-stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+}
+
+.aips-report-header, .aips-report-summary { justify-content: space-between; }
+.aips-report-heading, .aips-report-mark, .aips-report .aips-btn, .aips-report-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.aips-report-heading { gap: 12px; }
+.aips-report-mark {
+  justify-content: center;
+  flex: 0 0 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--aips-primary) 13%, transparent);
+  color: var(--aips-primary-text);
+}
+.aips-report-mark.is-partial {
+  background: color-mix(in srgb, #ed981c 14%, transparent);
+  color: #d7840a;
+}
+.aips-report-undo, .aips-report-toggle {
+  margin-left: auto;
+  padding: 6px 10px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.aips-report-undo {
+  color: var(--aips-text-sub);
+  background: transparent;
+  border-color: transparent;
+}
+.aips-report-undo:hover:not(:disabled) { color: var(--aips-danger); }
+.aips-report-toggle {
+  color: var(--aips-primary-text);
+  background: color-mix(in srgb, var(--aips-primary) 7%, var(--aips-card-bg));
+  border-color: color-mix(in srgb, var(--aips-primary) 30%, var(--aips-border));
+}
+.aips-report-summary, .aips-report .aips-run-details {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--aips-border);
+}
+.aips-report-stats { gap: 8px 20px; }
+.aips-report-stat { white-space: nowrap; gap: 4px; }
+.aips-report-stat strong { font-size: 17px; font-weight: 650; }
+.aips-report-stat.is-added strong { color: var(--aips-primary-text); }
+.aips-report-stat.is-failed { color: var(--aips-danger); }
+.aips-report-toggle svg { transition: transform .15s ease; }
+.aips-report-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.aips-report-warnings {
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--aips-text-sub);
+}
+.aips-report-warnings summary { cursor: pointer; }
 
 /* 整理记录 */
 .aips-history-table .aips-btn,
@@ -977,8 +1049,6 @@
 .aips-change + .aips-change { margin-top: 5px; }
 .aips-change-pages { justify-content: flex-end; }
 
-.aips-history-wrap { container-type: inline-size; }
-
 @container (max-width: 660px) {
   .aips-history-table, .aips-history-table tbody, .aips-history-table tr,
   .aips-history-table td { display: block; }
@@ -998,5 +1068,11 @@
   .aips-history-table .aips-history-detail { padding: 12px 8px; border: 0; }
 }
 @container (max-width: 500px) {
+  .aips-report { padding: 14px; }
+  .aips-report-heading { gap: 8px; }
+  .aips-report-header, .aips-report-summary { gap: 8px; }
+  .aips-report-undo { padding-inline: 4px; }
+  .aips-report-stat { flex-wrap: wrap; }
+  .aips-report .aips-change .aips-badge { white-space: nowrap; }
   .aips-change-song { grid-template-columns: minmax(0, 1fr); }
 }

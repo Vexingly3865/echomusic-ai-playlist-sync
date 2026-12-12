@@ -3894,9 +3894,9 @@ const PAGE_SIZE = 10;
 // 使用整理当时的曲目和歌单快照，避免歌单改名或移动曲目后改变历史记录。
 function groupByTrack(items) {
   const groups = new Map();
-  for (const item of items) {
+  for (const [index, item] of items.entries()) {
     const track = item.track || {};
-    const key = item.trackKey || track.trackKey || `row:${item.id}`;
+    const key = item.trackKey || track.trackKey || `row:${item.id ?? index}`;
     if (!groups.has(key)) {
       const { title, artistText } = splitArtistAndTitle(track.name, Array.isArray(track.singers) ? track.singers : []);
       groups.set(key, {
@@ -3926,7 +3926,8 @@ function createRunDetails(ctx, db) {
     name: 'AiPlaylistSyncRunDetails',
     props: { run: { type: Object, required: true } },
     setup({ run }) {
-      const songs = ref(null);
+      // 完成页已有本次执行结果，历史批次才需要读取 SQLite。
+      const songs = ref(run.songs ?? null);
       const loadError = ref('');
       const query = ref('');
       const page = ref(0);
@@ -3939,7 +3940,7 @@ function createRunDetails(ctx, db) {
           loadError.value = err?.message || String(err);
         }
       };
-      onMounted(load);
+      if (!songs.value) onMounted(load);
 
       const matches = computed(() => {
         const keyword = query.value.trim().toLowerCase();
@@ -3950,6 +3951,7 @@ function createRunDetails(ctx, db) {
         );
       });
 
+      const playlistName = (name) => run.songs ? name.replace(/^【AI】\s*/, '') || name : name;
       const change = (label, tone, text) =>
         h('div', { class: 'aips-change' }, [
           h('span', { class: ['aips-badge', `aips-badge-${tone}`] }, label),
@@ -3963,11 +3965,11 @@ function createRunDetails(ctx, db) {
             song.artistText ? h('div', { class: 'aips-text-xs aips-muted aips-mt-2' }, song.artistText) : null,
           ]),
           h('div', null, [
-            song.added.length ? change('新增', 'new', song.added.join('、')) : null,
-            song.removed.length ? change('移出', 'warn', song.removed.join('、')) : null,
+            song.added.length ? change('新增', 'new', song.added.map(playlistName).join('、')) : null,
+            song.removed.length ? change('移出', 'warn', song.removed.map(playlistName).join('、')) : null,
             song.ignored ? change('永久忽略', 'muted', '以后整理时跳过这首歌') : null,
             ...song.failures.map((f) =>
-              change(`${f.action}失败`, 'danger', [f.playlist, f.error].filter(Boolean).join(' · '))
+              change(`${f.action}失败`, 'danger', [playlistName(f.playlist), f.error].filter(Boolean).join(' · '))
             ),
           ]),
         ]);
@@ -4029,13 +4031,14 @@ function createRunDetails(ctx, db) {
   });
 }
 
+__exports.groupByTrack = groupByTrack;
 __exports.createRunDetails = createRunDetails;
 
 });
 
 __define("./ui/MainPage.js", (__require, __exports) => {
 const { DIMENSION_LABELS } = __require("./constants.js");
-const { createRunDetails } = __require("./ui/RunDetails.js");
+const { createRunDetails, groupByTrack } = __require("./ui/RunDetails.js");
 
 const RUN_STATUS = {
   completed: '已完成',
@@ -4213,48 +4216,33 @@ function createMainPage(ctx, service, { openSettings }) {
         statusText.value = '正在后台执行同步...';
         try {
           const snap = snapshot.value;
-          const profileById = new Map(snap.profiles.map((p) => [String(p.listId), p]));
           const res = await service.runConfirmedSync();
-          // 完成页和整理记录使用相同的执行结果，排除失败项和复核后跳过的曲目。
-          const removedDetails = [];
-          const additions = new Map();
-          for (const change of res.items) {
-            if (change.status !== 'ok') continue;
-            if (change.action === 'remove') {
-              removedDetails.push({ name: change.track.name, listName: change.listName });
-            } else if (change.action === 'add') {
-              if (!additions.has(change.trackKey)) additions.set(change.trackKey, []);
-              additions.get(change.trackKey).push(profileById.get(change.listId));
-            }
-          }
-          const addedDetails = snap.predictions.filter((item) => additions.has(item.trackKey)).map((item) => {
-            const newlyAdded = additions.get(item.trackKey).filter(Boolean);
-            return {
-              trackKey: item.trackKey,
-              title: item.feature.title || item.track.name,
-              artist: item.feature.artistText || '',
-              sceneNames: newlyAdded.filter((p) => !p.isExclusive && (p.dimensionGroup || 'scene') === 'scene').map((p) => p.name),
-              eraNames: newlyAdded.filter((p) => !p.isExclusive && p.dimensionGroup === 'era').map((p) => p.name),
-              otherNames: newlyAdded.filter((p) => p.isExclusive || !['scene', 'era'].includes(p.dimensionGroup || 'scene')).map((p) => p.name),
-              source: item.source,
-            };
-          });
-
+          const songs = groupByTrack(res.items);
+          const updatedPlaylists = new Set(
+            res.items.filter((i) => i.status === 'ok' && (i.action === 'add' || i.action === 'remove'))
+              .map((i) => String(i.listId))
+          );
+          // 只统计成功的实际变动。同一首歌写入多张歌单时，分别展示歌曲数与操作数。
+          const added = songs.filter((s) => s.added.length).length;
+          const removed = songs.filter((s) => s.removed.length).length;
+          const ignored = songs.filter((s) => s.ignored).length;
+          const failed = res.failedAdds.length;
+          if (failed) songs.sort((a, b) => b.failures.length - a.failures.length);
           previewOpen.value = false;
           organizeReport.value = {
-            status: 'done',
             runId: res.runId,
+            status: failed ? 'partial' : 'completed',
             likedCount: snap.liked.tracks.length,
-            actualRemove: res.actualRemove,
+            playlistCount: updatedPlaylists.size,
+            added, removed, ignored, failed,
             actualAdd: res.actualAdd,
-            failedCount: (res.failedAdds || []).length,
-            addedDetails,
-            removedDetails,
+            actualRemove: res.actualRemove,
+            songs,
+            expanded: false,
             warnings: snap.warnings || [],
-            finishedAt: Date.now(),
           };
-          if (res.failedAdds.length) ctx.toast.warning(`有 ${res.failedAdds.length} 条新增失败，请查看整理记录`);
-          else ctx.toast.success(`同步完成：清理 ${res.actualRemove} 条，新增 ${res.actualAdd} 条`);
+          if (failed) ctx.toast.warning(`${failed} 条新增失败，请查看明细`);
+          else ctx.toast.success('整理完成');
         } catch (err) {
           ctx.toast.danger(`同步失败：${err?.message || String(err)}`);
         } finally {
@@ -4309,7 +4297,7 @@ function createMainPage(ctx, service, { openSettings }) {
             ]),
             statusText.value
               ? h('div', { class: 'aips-status-line aips-mt-12' }, statusText.value)
-              : lastRun
+              : lastRun && !rep
                 ? h(
                     'div',
                     { class: 'aips-text-xs aips-muted aips-mt-12' },
@@ -4318,7 +4306,6 @@ function createMainPage(ctx, service, { openSettings }) {
                 : null,
           ]),
 
-          // 一键整理完成战报
           rep ? renderOrganizeReport(rep) : null,
 
           // 按需展开的简洁预览确认区
@@ -4326,84 +4313,63 @@ function createMainPage(ctx, service, { openSettings }) {
         ]);
       };
 
+      const reportIcon = (path, size = 16) => h('svg', {
+        viewBox: '0 0 24 24', width: size, height: size, fill: 'none', stroke: 'currentColor',
+        'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
+      }, [h('path', { d: path })]);
+
       const renderOrganizeReport = (rep) => {
-        if (rep.status === 'blocked') {
-          return h('div', { class: 'aips-alert aips-alert-danger' }, `⚠️ ${rep.reason}`);
-        }
-        if (rep.status === 'noop') {
-          return h('section', { class: 'aips-card aips-report-ok' }, [
-            h('div', { class: 'aips-title' }, '✨ 全部歌单已是最新状态'),
-            h(
-              'p',
-              { class: 'aips-text-sm aips-muted aips-mt-4', style: 'margin-bottom: 0;' },
-              `『我喜欢』共 ${rep.likedCount} 首红心歌曲，${rep.playlistCount} 张【AI】歌单均已核对一致，没有需要清理或新增的曲目。`
-            ),
-          ]);
-        }
+        const noChanges = rep.status === 'noop' || !rep.songs?.length;
+        const partial = rep.status === 'partial';
+        const canUndo = rep.actualAdd > 0 || rep.actualRemove > 0;
+        let title = noChanges ? '无需整理' : '整理完成';
+        if (partial) title = canUndo || rep.ignored ? '部分完成' : '新增失败';
+        const subtitle = [
+          `「我喜欢」${rep.likedCount.toLocaleString('zh-CN')} 首`,
+          rep.status === 'noop' ? `已核对 ${rep.playlistCount} 张歌单` : null,
+          canUndo ? `已更新 ${rep.playlistCount} 张歌单` : null,
+        ].filter(Boolean).join(' · ');
 
-        return h('section', { class: 'aips-card' }, [
-          h('div', { class: 'aips-card-header' }, [
-            h('div', null, [
-              h('h3', { class: 'aips-title' }, rep.failedCount ? `部分完成 · ${rep.failedCount} 条新增失败` : '✅ 整理完成'),
-              h(
-                'div',
-                { class: 'aips-text-xs aips-muted aips-mt-2' },
-                `『我喜欢』现有 ${rep.likedCount} 首 · 移出 ${rep.actualRemove} 条 · 新增归类 ${rep.addedDetails.length} 首（写入 ${rep.actualAdd} 条）`
-              ),
+        const stat = (label, count, tone, entries = count) => count
+          ? h('span', { class: ['aips-report-stat', `is-${tone}`] }, [
+              label, h('strong', null, String(count)), tone === 'failed' ? '条' : '首',
+              entries !== count ? h('span', { class: 'aips-muted aips-text-xs' }, `（共 ${entries} 条记录）`) : null,
+            ])
+          : null;
+
+        return h('section', { class: 'aips-card aips-report', key: rep.runId || 'noop' }, [
+          h('div', { class: 'aips-report-header' }, [
+            h('div', { class: 'aips-report-heading', role: 'status' }, [
+              h('span', { class: ['aips-report-mark', partial ? 'is-partial' : ''] }, [
+                reportIcon(partial ? 'M12 6v7m0 4v.1' : 'm5 12 4 4L19 6', 21),
+              ]),
+              h('div', null, [
+                h('h3', { class: 'aips-title' }, title),
+                h('div', { class: 'aips-text-xs aips-muted aips-mt-2' }, subtitle),
+              ]),
             ]),
-            h(
-              'button',
-              {
-                class: 'aips-btn aips-btn-sm aips-btn-danger-ghost',
-                disabled: busy.value,
-                onClick: () => handleRollback(rep.runId),
-              },
-              '一键撤销本次整理'
-            ),
+            !noChanges ? h('button', {
+              type: 'button', class: 'aips-btn aips-report-toggle', 'aria-expanded': rep.expanded,
+              onClick: () => { rep.expanded = !rep.expanded; },
+            }, [rep.expanded ? '收起明细' : '查看明细', reportIcon('m6 9 6 6 6-6')]) : null,
           ]),
-
-          ...(rep.warnings || []).map((w) => h('div', { class: 'aips-alert aips-alert-warn aips-mb-8' }, `ℹ️ ${w}`)),
-
-          rep.addedDetails.length > 0
-            ? h('table', { class: 'aips-table' }, [
-                h('thead', null, [
-                  h('tr', null, [
-                    h('th', null, '新增歌曲'),
-                    h('th', null, '场景歌单'),
-                    h('th', null, '年代 / 专题'),
-                  ]),
-                ]),
-                h(
-                  'tbody',
-                  null,
-                  rep.addedDetails.map((d) =>
-                    h('tr', { key: d.trackKey }, [
-                      h('td', null, [
-                        h('strong', null, d.title),
-                        d.artist ? h('span', { class: 'aips-text-xs aips-muted' }, ` · ${d.artist}`) : null,
-                      ]),
-                      h('td', { class: 'aips-text-sm' }, d.sceneNames.map((n) => n.replace(/^【AI】/, '')).join('、') || '-'),
-                      h(
-                        'td',
-                        { class: 'aips-text-sm' },
-                        [...d.eraNames, ...d.otherNames].map((n) => n.replace(/^【AI】/, '')).join('、') || '-'
-                      ),
-                    ])
-                  )
-                ),
-              ])
-            : null,
-
-          rep.removedDetails.length > 0
-            ? h('div', { class: 'aips-subcard aips-mt-12' }, [
-                h('div', { class: 'aips-text-xs aips-muted aips-mb-4' }, `已从【AI】歌单移出（${rep.removedDetails.length} 条）：`),
-                h(
-                  'div',
-                  { class: 'aips-text-xs' },
-                  rep.removedDetails.map((r) => `「${r.listName}」${r.name}`).join('； ')
-                ),
-              ])
-            : null,
+          !noChanges ? h('div', { class: 'aips-report-summary' }, [
+            h('div', { class: 'aips-report-stats' }, [
+              stat('新增', rep.added, 'added', rep.actualAdd),
+              stat('移出', rep.removed, 'removed', rep.actualRemove),
+              stat('永久忽略', rep.ignored, 'ignored'),
+              stat('新增失败', rep.failed, 'failed'),
+            ]),
+            canUndo ? h('button', {
+              type: 'button', class: 'aips-btn aips-report-undo', disabled: busy.value,
+              onClick: () => handleRollback(rep.runId),
+            }, [reportIcon('M9 5 4 10l5 5M4 10h10a6 6 0 0 1 6 6v3'), '撤销本次整理']) : null,
+          ]) : null,
+          rep.warnings?.length ? h('details', { class: 'aips-report-warnings' }, [
+            h('summary', null, `${rep.warnings.length} 条分类提示`),
+            ...rep.warnings.map((w) => h('div', { class: 'aips-mt-6' }, w)),
+          ]) : null,
+          rep.expanded ? h(RunDetails, { run: rep }) : null,
         ]);
       };
 
@@ -4628,7 +4594,7 @@ function createMainPage(ctx, service, { openSettings }) {
       };
 
       const renderHistoryView = () =>
-        h('div', { class: 'aips-home-wrap aips-history-wrap' }, [
+        h('div', { class: 'aips-home-wrap' }, [
           h('section', { class: 'aips-card' }, [
             h('div', { class: 'aips-card-header' }, [
               h('h3', { class: 'aips-title' }, '历史整理记录'),
