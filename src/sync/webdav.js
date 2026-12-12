@@ -1,5 +1,6 @@
 const FILE_NAME = 'ai-playlist-sync.settings.enc.json';
-const MAX_BYTES = 4 * 1024 * 1024;
+// 同一密文中包括当前配置和最多十个历史版本。
+const MAX_BYTES = 32 * 1024 * 1024;
 const encoder = new TextEncoder();
 
 // 只将插件自行生成的提示显示在设置页。宿主异常和服务器响应可能包含完整地址或认证信息。
@@ -40,7 +41,7 @@ export async function encryptConfig(data, phrase, purpose) {
   const plaintext = encoder.encode(JSON.stringify(data));
   const ciphertext = await subtle.encrypt(params, key, plaintext);
   const text = JSON.stringify({ version: 1, salt: base64(salt), iv: base64(iv), data: base64(new Uint8Array(ciphertext)) });
-  if (text.length > MAX_BYTES) throw new SyncError('加密配置超过 4 MB，请减少同步内容');
+  if (text.length > MAX_BYTES) throw new SyncError('加密配置和历史超过 32 MB，请减少同步内容');
   return text;
 }
 

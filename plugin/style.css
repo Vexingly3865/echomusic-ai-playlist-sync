@@ -845,6 +845,10 @@
 
 /* 仅在用户选择方向并确认后同步设置 */
 .aips-cloud-sync { gap: 13px; overflow-wrap: anywhere; }
+.aips-cloud-state { display: flex; gap: 6px 14px; flex-wrap: wrap; color: var(--aips-text-sub); font-size: 12px; }
+.aips-cloud-state strong, .aips-cloud-diff summary { color: var(--aips-accent); }
+.aips-cloud-diff summary { cursor: pointer; }
+.aips-cloud-diff .aips-settings-list { margin-top: 8px; max-height: 230px; overflow-y: auto; }
 .aips-cloud-title, .aips-cloud-option, .aips-cloud-actions {
   display: flex;
   align-items: center;

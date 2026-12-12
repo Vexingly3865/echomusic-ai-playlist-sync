@@ -133,6 +133,7 @@ export function createSettingsPanel(ctx, service) {
           }
           markSaved();
           ctx.toast.success('设置已保存，下次整理时生效');
+          await cloud.afterSave();
         } catch (err) {
           ctx.toast.danger(`保存失败：${err?.message || String(err)}`);
         } finally {

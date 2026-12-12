@@ -247,3 +247,61 @@ test('拒绝明文和含凭据的地址，错误信息不回显服务端内容�
   await assert.rejects(fakeSuccess.write('encrypted', null), /校验不一致/);
   await assert.rejects(fakeSuccess.write('encrypted', { text: 'changed', etag: '' }), /云端配置已变化/);
 });
+
+test('保留十个加密历史版本，恢复历史只更新本机，差异隐藏密钥及地址', async (t) => {
+  const net = server();
+  const { db, sync } = await device(t, net);
+  const conn = login();
+  const phrase = randomUUID();
+  const profile = { ...DEFAULT_LLM_PROFILE, apiKey: randomUUID(), baseUrl: address() };
+  await db.setKv('playlist_catalog', [{ listId: '8', name: '专题' }]);
+  for (let i = 0; i < 12; i++) {
+    await db.saveLlmProfile({ ...profile, model: 'test-' + i });
+    await db.saveSettings({ playlistGroups: { 8: i % 2 ? 'scene' : 'era' } });
+    const plan = await sync.preview('upload', conn, phrase);
+    await plan.apply(plan.defaults, phrase);
+  }
+  assert.ok(!net.text.includes(profile.apiKey));
+  const latest = await sync.preview('download', conn, phrase);
+  assert.equal(latest.history.length, 10);
+  await db.saveLlmProfile({ ...profile, apiKey: randomUUID(), baseUrl: address() });
+  const old = await sync.preview('download', conn, phrase, latest.history[8].updatedAt);
+  const changes = old.changes();
+  assert.ok(changes.some((r) => r.label === '专题' && r.remote === '年代'));
+  for (const s of [profile.apiKey, profile.baseUrl]) assert.ok(!JSON.stringify(changes).includes(s));
+  const before = net.text;
+  await old.apply(old.defaults);
+  assert.equal((await db.getLlmProfiles())[0].model, 'test-2');
+  assert.ok(net.text === before);
+  assert.equal((await sync.status()).auto, false);
+});
+
+test('自动同步只覆盖确认过的范围，锁定或其他设备上传后不覆盖云端', async (t) => {
+  const net = server();
+  const a = await device(t, net);
+  const b = await device(t, net);
+  const conn = login();
+  const phrase = randomUUID();
+  const plan = await a.sync.preview('upload', conn, phrase);
+  await plan.apply({ playlistGroups: true }, phrase);
+  await a.sync.remember(conn, phrase);
+  await a.sync.unlock(phrase);
+  await a.sync.setAuto(true);
+  await a.db.saveSettings({ playlistGroups: { 2: 'era' } });
+  assert.ok(await a.sync.afterSave());
+  const data = await decryptConfig(net.text, phrase, 'settings');
+  assert.deepEqual(data.config, { playlistGroups: { 2: 'era' } });
+  assert.ok(await a.sync.checkRemote());
+  a.sync.lock();
+  await assert.rejects(a.sync.afterSave(), /解锁/);
+  await a.sync.unlock(phrase);
+  await b.db.saveSettings({ playlistGroups: { 2: 'scene' } });
+  const other = await b.sync.preview('upload', conn, phrase);
+  await other.apply({ playlistGroups: true });
+  const before = net.text;
+  await a.db.saveSettings({ playlistGroups: { 2: 'exclusive' } });
+  assert.equal(await a.sync.checkRemote(), false);
+  await assert.rejects(a.sync.afterSave(), /暂停/);
+  assert.ok(before === net.text);
+  assert.ok((await a.sync.preview('download', conn, phrase)).conflict);
+});

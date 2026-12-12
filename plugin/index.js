@@ -3554,6 +3554,469 @@ __exports.rollbackSyncRun = rollbackSyncRun;
 
 });
 
+__define("./sync/webdav.js", (__require, __exports) => {
+const FILE_NAME = 'ai-playlist-sync.settings.enc.json';
+// 同一密文中包括当前配置和最多十个历史版本。
+const MAX_BYTES = 32 * 1024 * 1024;
+const encoder = new TextEncoder();
+
+// 只将插件自行生成的提示显示在设置页。宿主异常和服务器响应可能包含完整地址或认证信息。
+class SyncError extends Error {}
+
+function base64(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(binary);
+}
+
+function decode(text) {
+  if (typeof text !== 'string' || text.length > MAX_BYTES) throw new SyncError('加密文件格式异常');
+  const bytes = Uint8Array.from(atob(text), (ch) => ch.charCodeAt(0));
+  if (base64(bytes) !== text) throw new SyncError('加密文件格式异常');
+  return bytes;
+}
+
+// v1 使用固定参数，不接受服务端提供的算法或迭代次数。连接信息和云端配置不可互换。
+async function vault(phrase, salt, iv, purpose) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw new SyncError('当前环境无法使用加密功能，已停止同步');
+  const secret = await subtle.importKey('raw', encoder.encode(phrase), 'PBKDF2', false, ['deriveKey']);
+  const key = await subtle.deriveKey(
+    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 600000 },
+    secret, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
+  );
+  const additionalData = encoder.encode('ai-playlist-sync/v1/' + purpose);
+  return { subtle, key, params: { name: 'AES-GCM', iv, additionalData, tagLength: 128 } };
+}
+
+async function encryptConfig(data, phrase, purpose) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const { subtle, key, params } = await vault(phrase, salt, iv, purpose);
+  const plaintext = encoder.encode(JSON.stringify(data));
+  const ciphertext = await subtle.encrypt(params, key, plaintext);
+  const text = JSON.stringify({ version: 1, salt: base64(salt), iv: base64(iv), data: base64(new Uint8Array(ciphertext)) });
+  if (text.length > MAX_BYTES) throw new SyncError('加密配置和历史超过 32 MB，请减少同步内容');
+  return text;
+}
+
+async function decryptConfig(text, phrase, purpose) {
+  if (typeof text !== 'string' || text.length > MAX_BYTES) throw new SyncError('加密文件大小或格式异常');
+  try {
+    const blob = JSON.parse(text);
+    if (blob?.version !== 1) throw new SyncError('无法识别加密文件版本，未覆盖任何配置');
+    const salt = decode(blob.salt);
+    const iv = decode(blob.iv);
+    const bytes = decode(blob.data);
+    if (salt.length !== 16 || iv.length !== 12 || bytes.length < 16) throw new SyncError('加密文件格式异常');
+    const { subtle, key, params } = await vault(phrase, salt, iv, purpose);
+    const plaintext = await subtle.decrypt(params, key, bytes);
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext));
+  } catch (err) {
+    if (err instanceof SyncError) throw err;
+    throw new SyncError('同步口令不正确或加密文件已损坏，未覆盖任何配置');
+  }
+}
+
+function directory(address) {
+  let url;
+  try {
+    url = new URL(address);
+  } catch {
+    throw new SyncError('请填写完整的 WebDAV 目录地址');
+  }
+  if (url.protocol !== 'https:' || !/^https:\/\/[^/]/i.test(address)) {
+    throw new SyncError('请使用 HTTPS 目录地址，避免泄露登录信息');
+  }
+  if (url.username || url.password || /[?#\\\x00-\x1f]/.test(address)) {
+    throw new SyncError('目录地址不能含登录信息、查询参数或片段');
+  }
+  if (!url.pathname.endsWith('/')) url.pathname += '/';
+  return url.href;
+}
+
+function checkStatus(status) {
+  if (status === 401 || status === 403) throw new SyncError('认证或授权失败，请检查账号、应用密码和目录权限');
+  if (status === 404 || status === 409) throw new SyncError('找不到 WebDAV 目录，请先在服务器上创建目录');
+  if (status === 412) throw new SyncError('云端配置已变化，请重新预览后再上传');
+  if (status === 423) throw new SyncError('云端文件被锁定，请稍后再试');
+  if (status === 507) throw new SyncError('WebDAV 存储空间不足');
+  if (status >= 300 && status < 400) throw new SyncError('已拦截重定向，请填写最终的 HTTPS 目录地址');
+  throw new SyncError('WebDAV 请求未成功' + (Number.isInteger(status) ? '（HTTP ' + status + '）' : ''));
+}
+
+function webdavClient(ctx, { address, username, password }) {
+  const root = directory(address.trim());
+  const user = username.trim();
+  if (!user || !password || /[:\r\n]/.test(user)) throw new SyncError('请填写有效的 WebDAV 账号和密码');
+  const auth = 'Basic ' + base64(encoder.encode(user + ':' + password));
+  const request = async (method, headers, body) => {
+    try {
+      return await ctx.net.request({
+        url: method === 'PROPFIND' ? root : root + FILE_NAME,
+        method, headers: { Authorization: auth, 'Cache-Control': 'no-store', ...headers },
+        ...(body === undefined ? {} : { body }),
+        responseType: 'text', timeoutMs: 30000, maxResponseBytes: MAX_BYTES, maxRedirects: 0,
+      });
+    } catch {
+      throw new SyncError('无法完成 WebDAV 请求，请检查网络、目录地址、证书和文件大小');
+    }
+  };
+  const read = async () => {
+    const res = await request('GET');
+    if (res?.status === 404) return null;
+    if (res?.status !== 200) checkStatus(res?.status);
+    const tag = res.headers?.etag ?? res.headers?.ETag;
+    const etag = typeof tag === 'string' && /^"[^"\s\x00-\x1f]*"$/.test(tag) ? tag : '';
+    return { text: res.data, etag };
+  };
+
+  return {
+    async test() {
+      const res = await request('PROPFIND', { Depth: '0', 'Content-Type': 'application/xml; charset=utf-8' },
+        '<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>');
+      if (res?.status !== 207) checkStatus(res?.status);
+      if (!/<(?:[\w.-]+:)?collection[\s/>]/i.test(res.data)) throw new SyncError('请确认此地址指向可访问的 WebDAV 目录');
+    },
+    read,
+    async write(text, previous) {
+      const headers = { 'Content-Type': 'application/json' };
+      if (!previous) headers['If-None-Match'] = '*';
+      else if (previous.etag) headers['If-Match'] = previous.etag;
+      else if ((await read())?.text !== previous.text) {
+        throw new SyncError('云端配置已变化，请重新预览后再上传');
+      }
+      const res = await request('PUT', headers, text);
+      if (![200, 201, 204].includes(res?.status)) checkStatus(res?.status);
+      if ((await read())?.text !== text) throw new SyncError('上传后校验不一致，请重新读取云端配置');
+    },
+  };
+}
+
+__exports.encryptConfig = encryptConfig;
+__exports.decryptConfig = decryptConfig;
+__exports.webdavClient = webdavClient;
+__exports.SyncError = SyncError;
+
+});
+
+__define("./sync/configDiff.js", (__require, __exports) => {
+const { PLAYLIST_GROUPS } = __require("./constants.js");
+
+// 连接地址与密钥仅比较是否变化，不把值返回给界面。
+function configDiff(local, remote, catalog) {
+  const rows = [];
+  const compare = (section, label, a, b, hidden = false) => {
+    if (a === b) return;
+    rows.push({ section, label, local: hidden ? '••••' : a || '—', remote: hidden ? '有变化' : b || '—' });
+  };
+  const left = local.models;
+  const right = remote.models;
+  const mode = (m) => m && (m.classifierMode === 'cloud' ? '大模型' : '本地');
+  const current = (m) => m?.profiles.find((p) => p.id === m.activeLlmProfileId);
+  compare('models', '分类引擎', mode(left), mode(right));
+  compare('models', '当前方案', current(left)?.name, current(right)?.name);
+  const map = (m) => new Map((m?.profiles || []).map((p) => [p.id, p]));
+  const a = map(left);
+  const b = map(right);
+  for (const id of new Set([...a.keys(), ...b.keys()])) {
+    const x = a.get(id);
+    const y = b.get(id);
+    const label = x?.name || y?.name || '未命名方案';
+    compare('models', '方案名称', x?.name, y?.name);
+    compare('models', label + ' · 模型', x?.model, y?.model);
+    if (!x || !y) continue;
+    for (const [key, name] of Object.entries({ apiKey: '密钥', baseUrl: '接口地址', extraSystemPrompt: '提示词' })) {
+      compare('models', label + ' · ' + name, x[key], y[key], true);
+    }
+    for (const [key, name] of Object.entries({ temperature: '温度', maxTokens: '输出上限', timeoutMs: '超时', providerType: '服务类型' })) {
+      compare('models', label + ' · ' + name, String(x[key]), String(y[key]));
+    }
+  }
+  const names = new Map(catalog.map((p) => [String(p.listId), p.name]));
+  const group = (config, id) => config.playlistGroups && (PLAYLIST_GROUPS[config.playlistGroups[id]] || '自动识别');
+  for (const id of Object.keys({ ...local.playlistGroups, ...remote.playlistGroups })) {
+    compare('playlistGroups', names.get(id) || '歌单 ' + id, group(local, id), group(remote, id));
+  }
+  if (remote.ignoredTracks) {
+    const localKeys = new Set(local.ignoredTracks.map((t) => t.trackKey));
+    const remoteKeys = new Set(remote.ignoredTracks.map((t) => t.trackKey));
+    for (const t of local.ignoredTracks) {
+      if (!remoteKeys.has(t.trackKey)) compare('ignoredTracks', '忽略清单', t.name, '');
+    }
+    for (const t of remote.ignoredTracks) {
+      if (!localKeys.has(t.trackKey)) compare('ignoredTracks', '忽略清单', '', t.name);
+    }
+  }
+  return rows;
+}
+
+__exports.configDiff = configDiff;
+
+});
+
+__define("./sync/config.js", (__require, __exports) => {
+const { PLAYLIST_GROUPS } = __require("./constants.js");
+const { SyncError, decryptConfig, encryptConfig, webdavClient } = __require("./sync/webdav.js");
+const { configDiff } = __require("./sync/configDiff.js");
+
+const CONNECTION_KEY = 'webdav_connection_v1';
+const STATUS_KEY = 'webdav_status_v1';
+const SECTIONS = ['models', 'playlistGroups', 'ignoredTracks'];
+
+function check(ok) {
+  if (!ok) throw new SyncError('配置内容不完整或格式不受支持，已停止同步');
+}
+
+function string(value, max = 1024) {
+  check(typeof value === 'string' && value.length <= max);
+  return value;
+}
+
+function profile(p) {
+  check(p && typeof p === 'object' && /^[\w-]+$/.test(string(p.id, 128)));
+  const baseUrl = string(p.baseUrl, 4096);
+  if (baseUrl) {
+    let url;
+    try { url = new URL(baseUrl); } catch { throw new SyncError('模型方案中有无效的接口地址'); }
+    check(['http:', 'https:'].includes(url.protocol) && !url.username && !url.password);
+  }
+  check(Number.isFinite(p.temperature) && Number.isSafeInteger(p.maxTokens) && Number.isSafeInteger(p.timeoutMs));
+  return {
+    id: p.id, name: string(p.name), providerType: string(p.providerType, 128),
+    baseUrl, apiKey: string(p.apiKey, 16384), model: string(p.model),
+    temperature: p.temperature, maxTokens: p.maxTokens, timeoutMs: p.timeoutMs,
+    extraSystemPrompt: string(p.extraSystemPrompt, 65536),
+  };
+}
+
+// 同步范围采用字段白名单。数据库其他设置、WebDAV 凭据、扫描缓存、历史记录均不能进入快照。
+function sections(data) {
+  check(data && typeof data === 'object' && !Array.isArray(data));
+  const result = {};
+  if (Object.hasOwn(data, 'models')) {
+    const models = data.models;
+    check(models && ['local', 'cloud'].includes(models.classifierMode));
+    check(Array.isArray(models.profiles) && models.profiles.length > 0 && models.profiles.length <= 100);
+    const profiles = models.profiles.map(profile);
+    const ids = new Set(profiles.map((p) => p.id));
+    check(ids.size === profiles.length && ids.has(models.activeLlmProfileId));
+    result.models = { classifierMode: models.classifierMode, activeLlmProfileId: models.activeLlmProfileId, profiles };
+  }
+  if (Object.hasOwn(data, 'playlistGroups')) {
+    const groups = data.playlistGroups;
+    check(groups && typeof groups === 'object' && !Array.isArray(groups));
+    for (const [id, group] of Object.entries(groups)) {
+      check(/^[a-zA-Z0-9][\w-]{0,127}$/.test(id) && typeof group === 'string' && Object.hasOwn(PLAYLIST_GROUPS, group));
+    }
+    result.playlistGroups = { ...groups };
+  }
+  if (Object.hasOwn(data, 'ignoredTracks')) {
+    check(Array.isArray(data.ignoredTracks) && data.ignoredTracks.length <= 2000);
+    const keys = new Set();
+    result.ignoredTracks = data.ignoredTracks.map((t) => {
+      check(t && string(t.trackKey) && !keys.has(t.trackKey) && Number.isSafeInteger(t.createdAt));
+      keys.add(t.trackKey);
+      return {
+        trackKey: t.trackKey, hash: string(t.hash), mixId: string(t.mixId), name: string(t.name, 4096),
+        reason: string(t.reason, 4096), createdAt: t.createdAt,
+      };
+    });
+  }
+  check(Object.keys(result).length);
+  return result;
+}
+
+async function readLocal(db) {
+  const { classifierMode, activeLlmProfileId, playlistGroups } = await db.getSettings(true);
+  const profiles = await db.getLlmProfiles(true);
+  const ignoredTracks = await db.getIgnoredTracks(true);
+  return { models: { classifierMode, activeLlmProfileId, profiles }, playlistGroups, ignoredTracks };
+}
+
+function summary(config) {
+  const { models, playlistGroups, ignoredTracks } = config;
+  return {
+    models: models?.profiles.length > 100 ? '超过 100 个'
+      : models ? models.profiles.length + ' 个 · ' + (models.classifierMode === 'cloud' ? '大模型' : '本地') : null,
+    playlistGroups: playlistGroups ? Object.keys(playlistGroups).length + ' 张' : null,
+    ignoredTracks: ignoredTracks?.length > 2000 ? '超过 2000 首' : ignoredTracks ? ignoredTracks.length + ' 首' : null,
+  };
+}
+
+function checkPhrase(phrase, password) {
+  if (typeof phrase !== 'string' || phrase.trim().length < 10) throw new SyncError('请设置至少 10 位的独立同步口令');
+  if (phrase === password) throw new SyncError('同步口令不能与 WebDAV 密码相同');
+}
+
+async function revision(text) {
+  if (!text) return '';
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(bytes), (n) => n.toString(16).padStart(2, '0')).join('');
+}
+
+function snapshot(value) {
+  check(Number.isSafeInteger(value?.updatedAt) && value.updatedAt > 0 && value.updatedAt < 8640000000000000);
+  return { updatedAt: value.updatedAt, config: sections(value.config) };
+}
+
+class ConfigSync {
+  constructor(ctx, db) {
+    this.ctx = ctx;
+    this.db = db;
+    this.session = null;
+  }
+
+  status() {
+    return this.db.getKv(STATUS_KEY, {}, true);
+  }
+
+  async setAuto(enabled) {
+    const state = await this.status();
+    if (enabled && (!this.session || !state.scope?.length)) throw new SyncError('请先手动同步模型或分组，并解锁本机连接');
+    await this.db.setKv(STATUS_KEY, { ...state, auto: enabled });
+  }
+
+  lock() {
+    this.session = null;
+  }
+
+  async checkRemote() {
+    if (!this.session) throw new SyncError('请先解锁云同步');
+    const prior = await webdavClient(this.ctx, this.session.connection).read();
+    const state = await this.status();
+    return !!prior && (await revision(prior.text)) === state.revision;
+  }
+
+  async afterSave() {
+    const state = await this.status();
+    if (!state.auto) return;
+    if (!this.session) throw new SyncError('配置已保存到本机，请先解锁云同步');
+    const { connection, phrase } = this.session;
+    const plan = await this.preview('upload', connection, phrase);
+    if (plan.revision !== state.revision || !state.scope?.length || state.scope.some((key) => !plan.defaults[key])) {
+      throw new SyncError('自动上传已暂停，请在云同步中核对差异后手动同步');
+    }
+    const selected = Object.fromEntries(state.scope.map((key) => [key, true]));
+    if (!plan.changes().some((row) => selected[row.section])) return;
+    await plan.apply(selected);
+    return true;
+  }
+
+  async hasConnection() {
+    return !!(await this.db.getKv(CONNECTION_KEY, null, true));
+  }
+
+  async unlock(phrase) {
+    const saved = await this.db.getKv(CONNECTION_KEY, null, true);
+    const { address, username, password } = await decryptConfig(saved, phrase, 'connection');
+    const connection = { address, username, password };
+    this.session = { connection, phrase };
+    return { ...connection };
+  }
+
+  async forget() {
+    this.lock();
+    await this.db.setKv(STATUS_KEY, {});
+    await this.db.setKv(CONNECTION_KEY, null);
+  }
+
+  async remember({ address, username, password }, phrase) {
+    checkPhrase(phrase, password);
+    const encrypted = await encryptConfig({ address, username, password }, phrase, 'connection');
+    await this.db.setKv(CONNECTION_KEY, encrypted);
+  }
+
+  test(connection) {
+    return webdavClient(this.ctx, connection).test();
+  }
+
+  async preview(direction, connection, phrase, version = null) {
+    check(direction === 'upload' || direction === 'download');
+    const upload = direction === 'upload';
+    checkPhrase(phrase, connection.password);
+    const dav = webdavClient(this.ctx, connection);
+    const prior = await dav.read();
+    if (!prior && !upload) throw new SyncError('此目录还没有云端配置，请先在原设备上传');
+    const file = prior ? await decryptConfig(prior.text, phrase, 'settings') : null;
+    const latest = prior ? snapshot(file) : null;
+    check(!file?.history || (Array.isArray(file.history) && file.history.length <= 10));
+    const history = (file?.history || []).map(snapshot);
+    const selectedVersion = version === null ? latest : history.find((v) => v.updatedAt === version);
+    if (version !== null && (upload || !selectedVersion)) throw new SyncError('历史版本已变化，请重新下载预览');
+    const remote = selectedVersion?.config || {};
+    const local = await readLocal(this.db);
+    const catalog = await this.db.getKv?.('playlist_catalog', []) || [];
+    const seen = await revision(prior?.text);
+    const state = await this.db.getKv?.(STATUS_KEY, {}) || {};
+    const source = upload ? local : remote;
+    const target = upload ? remote : local;
+    // 按方案 ID 比对，另一套方案有密钥并不能保护本方案。缺失的方案也会被整体替换掉。
+    const incomingKeys = new Set(source.models?.profiles.filter((p) => p.apiKey.trim()).map((p) => p.id));
+    const keysAtRisk = source.models && target.models
+      ? target.models.profiles.filter((p) => p.apiKey.trim() && !incomingKeys.has(p.id)).length
+      : 0;
+    const wouldClearKeys = keysAtRisk > 0;
+    const defaults = {
+      models: !!source.models && !wouldClearKeys && local.models.profiles.length <= 100,
+      // 新设备上的空分组不应默认清空另一端的手动设置。
+      playlistGroups: !!source.playlistGroups &&
+        (Object.keys(source.playlistGroups).length > 0 || !Object.keys(target.playlistGroups || {}).length),
+      ignoredTracks: false,
+    };
+    return {
+      upload, creating: !prior, updatedAt: selectedVersion?.updatedAt, local: summary(local), remote: summary(remote),
+      version, revision: seen, conflict: !!state.revision && state.revision !== seen,
+      history: history.map((v) => ({ updatedAt: v.updatedAt, ...summary(v.config) })),
+      changes: () => configDiff(local, remote, catalog),
+      defaults, wouldClearKeys, keysAtRisk,
+      apply: async (selection, confirmation) => {
+        if (!prior && confirmation !== phrase) throw new SyncError('两次输入的同步口令不一致');
+        const keys = SECTIONS.filter((key) => selection[key] && Object.hasOwn(source, key));
+        if (!keys.length) throw new SyncError('请至少选择一项可同步的配置');
+        if (keys.includes('models') && local.models.profiles.length > 100) throw new SyncError('模型方案超过 100 个，请取消勾选此项');
+        if (keys.includes('ignoredTracks') && local.ignoredTracks.length > 2000) throw new SyncError('忽略清单超过 2000 首，请取消勾选此项');
+        if (!upload && (await dav.read())?.text !== prior.text) throw new SyncError('云端配置已变化，请重新预览后再下载');
+        const current = await readLocal(this.db);
+        if (keys.some((key) => JSON.stringify(current[key]) !== JSON.stringify(local[key]))) {
+          throw new SyncError('本机配置已变化，请重新预览');
+        }
+        const selected = sections(Object.fromEntries(keys.map((key) => [key, source[key]])));
+        let result;
+        let lastVersion = latest?.updatedAt;
+        let lastRevision = seen;
+        if (upload) {
+          // 未选的云端部分原样保留，例如只更新分组时不能清空另一台设备保存的方案。
+          lastVersion = Math.max(Date.now(), (lastVersion || 0) + 1);
+          const content = {
+            updatedAt: lastVersion, config: { ...remote, ...selected },
+            history: latest ? [latest, ...history].slice(0, 10) : [],
+          };
+          const encrypted = await encryptConfig(content, phrase, 'settings');
+          await dav.write(encrypted, prior);
+          lastRevision = await revision(encrypted);
+        } else {
+          result = await this.db.restoreConfig(selected);
+        }
+        // 只允许自动上传最后一次手动确认过的项目。恢复历史时不反向覆盖云端。
+        const scope = version === null ? keys.filter((k) => k !== 'ignoredTracks') : [];
+        await this.db.setKv?.(STATUS_KEY, {
+          syncedAt: Date.now(), updatedAt: lastVersion, revision: lastRevision,
+          action: version !== null ? '恢复历史' : upload ? '上传' : '下载',
+          scope, auto: !!state.auto && scope.length > 0,
+        });
+        return result;
+      },
+    };
+  }
+}
+
+__exports.ConfigSync = ConfigSync;
+
+});
+
 __define("./service.js", (__require, __exports) => {
 const { DEFAULT_LLM_PROFILE } = __require("./constants.js");
 const { PluginDatabase } = __require("./storage/db.js");
@@ -3564,11 +4027,13 @@ const { buildTrainingDataset, LocalPlaylistModel } = __require("./classifier/loc
 const { ClassificationOrchestrator } = __require("./classifier/index.js");
 const { LlmClient } = __require("./classifier/llmClient.js");
 const { executeSyncPlan, rollbackSyncRun } = __require("./sync/runner.js");
+const { ConfigSync } = __require("./sync/config.js");
 
 class AiPlaylistSyncService {
   constructor(ctx) {
     this.ctx = ctx;
     this.db = new PluginDatabase(ctx);
+    this.configSync = new ConfigSync(ctx, this.db);
     this.kugou = new KugouClient(ctx);
     this.llmClient = new LlmClient(ctx);
     this.localModel = new LocalPlaylistModel();
@@ -3580,9 +4045,12 @@ class AiPlaylistSyncService {
     await this.db.open();
     const settings = await this.db.getSettings();
     this.kugou.updateSettings(settings);
+    const sync = await this.configSync.status().catch(() => ({}));
+    if (sync.auto) this.ctx.toast.info('云同步待解锁，请在设置中输入同步口令以检查更新');
   }
 
   async dispose() {
+    this.configSync.lock();
     await this.db.close();
   }
 
@@ -4702,333 +5170,6 @@ __exports.createMainPage = createMainPage;
 
 });
 
-__define("./sync/webdav.js", (__require, __exports) => {
-const FILE_NAME = 'ai-playlist-sync.settings.enc.json';
-const MAX_BYTES = 4 * 1024 * 1024;
-const encoder = new TextEncoder();
-
-// 只将插件自行生成的提示显示在设置页。宿主异常和服务器响应可能包含完整地址或认证信息。
-class SyncError extends Error {}
-
-function base64(bytes) {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 8192) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  }
-  return btoa(binary);
-}
-
-function decode(text) {
-  if (typeof text !== 'string' || text.length > MAX_BYTES) throw new SyncError('加密文件格式异常');
-  const bytes = Uint8Array.from(atob(text), (ch) => ch.charCodeAt(0));
-  if (base64(bytes) !== text) throw new SyncError('加密文件格式异常');
-  return bytes;
-}
-
-// v1 使用固定参数，不接受服务端提供的算法或迭代次数。连接信息和云端配置不可互换。
-async function vault(phrase, salt, iv, purpose) {
-  const subtle = globalThis.crypto?.subtle;
-  if (!subtle) throw new SyncError('当前环境无法使用加密功能，已停止同步');
-  const secret = await subtle.importKey('raw', encoder.encode(phrase), 'PBKDF2', false, ['deriveKey']);
-  const key = await subtle.deriveKey(
-    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 600000 },
-    secret, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
-  );
-  const additionalData = encoder.encode('ai-playlist-sync/v1/' + purpose);
-  return { subtle, key, params: { name: 'AES-GCM', iv, additionalData, tagLength: 128 } };
-}
-
-async function encryptConfig(data, phrase, purpose) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const { subtle, key, params } = await vault(phrase, salt, iv, purpose);
-  const plaintext = encoder.encode(JSON.stringify(data));
-  const ciphertext = await subtle.encrypt(params, key, plaintext);
-  const text = JSON.stringify({ version: 1, salt: base64(salt), iv: base64(iv), data: base64(new Uint8Array(ciphertext)) });
-  if (text.length > MAX_BYTES) throw new SyncError('加密配置超过 4 MB，请减少同步内容');
-  return text;
-}
-
-async function decryptConfig(text, phrase, purpose) {
-  if (typeof text !== 'string' || text.length > MAX_BYTES) throw new SyncError('加密文件大小或格式异常');
-  try {
-    const blob = JSON.parse(text);
-    if (blob?.version !== 1) throw new SyncError('无法识别加密文件版本，未覆盖任何配置');
-    const salt = decode(blob.salt);
-    const iv = decode(blob.iv);
-    const bytes = decode(blob.data);
-    if (salt.length !== 16 || iv.length !== 12 || bytes.length < 16) throw new SyncError('加密文件格式异常');
-    const { subtle, key, params } = await vault(phrase, salt, iv, purpose);
-    const plaintext = await subtle.decrypt(params, key, bytes);
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext));
-  } catch (err) {
-    if (err instanceof SyncError) throw err;
-    throw new SyncError('同步口令不正确或加密文件已损坏，未覆盖任何配置');
-  }
-}
-
-function directory(address) {
-  let url;
-  try {
-    url = new URL(address);
-  } catch {
-    throw new SyncError('请填写完整的 WebDAV 目录地址');
-  }
-  if (url.protocol !== 'https:' || !/^https:\/\/[^/]/i.test(address)) {
-    throw new SyncError('请使用 HTTPS 目录地址，避免泄露登录信息');
-  }
-  if (url.username || url.password || /[?#\\\x00-\x1f]/.test(address)) {
-    throw new SyncError('目录地址不能含登录信息、查询参数或片段');
-  }
-  if (!url.pathname.endsWith('/')) url.pathname += '/';
-  return url.href;
-}
-
-function checkStatus(status) {
-  if (status === 401 || status === 403) throw new SyncError('认证或授权失败，请检查账号、应用密码和目录权限');
-  if (status === 404 || status === 409) throw new SyncError('找不到 WebDAV 目录，请先在服务器上创建目录');
-  if (status === 412) throw new SyncError('云端配置已变化，请重新预览后再上传');
-  if (status === 423) throw new SyncError('云端文件被锁定，请稍后再试');
-  if (status === 507) throw new SyncError('WebDAV 存储空间不足');
-  if (status >= 300 && status < 400) throw new SyncError('已拦截重定向，请填写最终的 HTTPS 目录地址');
-  throw new SyncError('WebDAV 请求未成功' + (Number.isInteger(status) ? '（HTTP ' + status + '）' : ''));
-}
-
-function webdavClient(ctx, { address, username, password }) {
-  const root = directory(address.trim());
-  const user = username.trim();
-  if (!user || !password || /[:\r\n]/.test(user)) throw new SyncError('请填写有效的 WebDAV 账号和密码');
-  const auth = 'Basic ' + base64(encoder.encode(user + ':' + password));
-  const request = async (method, headers, body) => {
-    try {
-      return await ctx.net.request({
-        url: method === 'PROPFIND' ? root : root + FILE_NAME,
-        method, headers: { Authorization: auth, 'Cache-Control': 'no-store', ...headers },
-        ...(body === undefined ? {} : { body }),
-        responseType: 'text', timeoutMs: 30000, maxResponseBytes: MAX_BYTES, maxRedirects: 0,
-      });
-    } catch {
-      throw new SyncError('无法完成 WebDAV 请求，请检查网络、目录地址、证书和文件大小');
-    }
-  };
-  const read = async () => {
-    const res = await request('GET');
-    if (res?.status === 404) return null;
-    if (res?.status !== 200) checkStatus(res?.status);
-    const tag = res.headers?.etag ?? res.headers?.ETag;
-    const etag = typeof tag === 'string' && /^"[^"\s\x00-\x1f]*"$/.test(tag) ? tag : '';
-    return { text: res.data, etag };
-  };
-
-  return {
-    async test() {
-      const res = await request('PROPFIND', { Depth: '0', 'Content-Type': 'application/xml; charset=utf-8' },
-        '<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>');
-      if (res?.status !== 207) checkStatus(res?.status);
-      if (!/<(?:[\w.-]+:)?collection[\s/>]/i.test(res.data)) throw new SyncError('请确认此地址指向可访问的 WebDAV 目录');
-    },
-    read,
-    async write(text, previous) {
-      const headers = { 'Content-Type': 'application/json' };
-      if (!previous) headers['If-None-Match'] = '*';
-      else if (previous.etag) headers['If-Match'] = previous.etag;
-      else if ((await read())?.text !== previous.text) {
-        throw new SyncError('云端配置已变化，请重新预览后再上传');
-      }
-      const res = await request('PUT', headers, text);
-      if (![200, 201, 204].includes(res?.status)) checkStatus(res?.status);
-      if ((await read())?.text !== text) throw new SyncError('上传后校验不一致，请重新读取云端配置');
-    },
-  };
-}
-
-__exports.encryptConfig = encryptConfig;
-__exports.decryptConfig = decryptConfig;
-__exports.webdavClient = webdavClient;
-__exports.SyncError = SyncError;
-
-});
-
-__define("./sync/config.js", (__require, __exports) => {
-const { PLAYLIST_GROUPS } = __require("./constants.js");
-const { SyncError, decryptConfig, encryptConfig, webdavClient } = __require("./sync/webdav.js");
-
-const CONNECTION_KEY = 'webdav_connection_v1';
-const SECTIONS = ['models', 'playlistGroups', 'ignoredTracks'];
-
-function check(ok) {
-  if (!ok) throw new SyncError('配置内容不完整或格式不受支持，已停止同步');
-}
-
-function string(value, max = 1024) {
-  check(typeof value === 'string' && value.length <= max);
-  return value;
-}
-
-function profile(p) {
-  check(p && typeof p === 'object' && /^[\w-]+$/.test(string(p.id, 128)));
-  const baseUrl = string(p.baseUrl, 4096);
-  if (baseUrl) {
-    let url;
-    try { url = new URL(baseUrl); } catch { throw new SyncError('模型方案中有无效的接口地址'); }
-    check(['http:', 'https:'].includes(url.protocol) && !url.username && !url.password);
-  }
-  check(Number.isFinite(p.temperature) && Number.isSafeInteger(p.maxTokens) && Number.isSafeInteger(p.timeoutMs));
-  return {
-    id: p.id, name: string(p.name), providerType: string(p.providerType, 128),
-    baseUrl, apiKey: string(p.apiKey, 16384), model: string(p.model),
-    temperature: p.temperature, maxTokens: p.maxTokens, timeoutMs: p.timeoutMs,
-    extraSystemPrompt: string(p.extraSystemPrompt, 65536),
-  };
-}
-
-// 同步范围采用字段白名单。数据库其他设置、WebDAV 凭据、扫描缓存、历史记录均不能进入快照。
-function sections(data) {
-  check(data && typeof data === 'object' && !Array.isArray(data));
-  const result = {};
-  if (Object.hasOwn(data, 'models')) {
-    const models = data.models;
-    check(models && ['local', 'cloud'].includes(models.classifierMode));
-    check(Array.isArray(models.profiles) && models.profiles.length > 0 && models.profiles.length <= 100);
-    const profiles = models.profiles.map(profile);
-    const ids = new Set(profiles.map((p) => p.id));
-    check(ids.size === profiles.length && ids.has(models.activeLlmProfileId));
-    result.models = { classifierMode: models.classifierMode, activeLlmProfileId: models.activeLlmProfileId, profiles };
-  }
-  if (Object.hasOwn(data, 'playlistGroups')) {
-    const groups = data.playlistGroups;
-    check(groups && typeof groups === 'object' && !Array.isArray(groups));
-    for (const [id, group] of Object.entries(groups)) {
-      check(/^[a-zA-Z0-9][\w-]{0,127}$/.test(id) && typeof group === 'string' && Object.hasOwn(PLAYLIST_GROUPS, group));
-    }
-    result.playlistGroups = { ...groups };
-  }
-  if (Object.hasOwn(data, 'ignoredTracks')) {
-    check(Array.isArray(data.ignoredTracks) && data.ignoredTracks.length <= 2000);
-    const keys = new Set();
-    result.ignoredTracks = data.ignoredTracks.map((t) => {
-      check(t && string(t.trackKey) && !keys.has(t.trackKey) && Number.isSafeInteger(t.createdAt));
-      keys.add(t.trackKey);
-      return {
-        trackKey: t.trackKey, hash: string(t.hash), mixId: string(t.mixId), name: string(t.name, 4096),
-        reason: string(t.reason, 4096), createdAt: t.createdAt,
-      };
-    });
-  }
-  check(Object.keys(result).length);
-  return result;
-}
-
-async function readLocal(db) {
-  const { classifierMode, activeLlmProfileId, playlistGroups } = await db.getSettings(true);
-  const profiles = await db.getLlmProfiles(true);
-  const ignoredTracks = await db.getIgnoredTracks(true);
-  return { models: { classifierMode, activeLlmProfileId, profiles }, playlistGroups, ignoredTracks };
-}
-
-function summary(config) {
-  const { models, playlistGroups, ignoredTracks } = config;
-  return {
-    models: models?.profiles.length > 100 ? '超过 100 个'
-      : models ? models.profiles.length + ' 个 · ' + (models.classifierMode === 'cloud' ? '大模型' : '本地') : null,
-    playlistGroups: playlistGroups ? Object.keys(playlistGroups).length + ' 张' : null,
-    ignoredTracks: ignoredTracks?.length > 2000 ? '超过 2000 首' : ignoredTracks ? ignoredTracks.length + ' 首' : null,
-  };
-}
-
-function checkPhrase(phrase, password) {
-  if (typeof phrase !== 'string' || phrase.trim().length < 10) throw new SyncError('请设置至少 10 位的独立同步口令');
-  if (phrase === password) throw new SyncError('同步口令不能与 WebDAV 密码相同');
-}
-
-class ConfigSync {
-  constructor(ctx, db) {
-    this.ctx = ctx;
-    this.db = db;
-  }
-
-  async hasConnection() {
-    return !!(await this.db.getKv(CONNECTION_KEY, null, true));
-  }
-
-  async unlock(phrase) {
-    const saved = await this.db.getKv(CONNECTION_KEY, null, true);
-    const { address, username, password } = await decryptConfig(saved, phrase, 'connection');
-    return { address, username, password };
-  }
-
-  async forget() {
-    await this.db.setKv(CONNECTION_KEY, null);
-  }
-
-  async remember({ address, username, password }, phrase) {
-    checkPhrase(phrase, password);
-    const encrypted = await encryptConfig({ address, username, password }, phrase, 'connection');
-    await this.db.setKv(CONNECTION_KEY, encrypted);
-  }
-
-  test(connection) {
-    return webdavClient(this.ctx, connection).test();
-  }
-
-  // 预览只返回数量和提交操作，配置明文不放入界面状态或提示信息。
-  async preview(direction, connection, phrase) {
-    check(direction === 'upload' || direction === 'download');
-    const upload = direction === 'upload';
-    checkPhrase(phrase, connection.password);
-    const dav = webdavClient(this.ctx, connection);
-    const prior = await dav.read();
-    if (!prior && !upload) throw new SyncError('此目录还没有云端配置，请先在原设备上传');
-    const file = prior ? await decryptConfig(prior.text, phrase, 'settings') : null;
-    if (prior) check(Number.isSafeInteger(file?.updatedAt) && file.updatedAt > 0 && file.updatedAt < 8640000000000000);
-    const remote = prior ? sections(file.config) : {};
-    const local = await readLocal(this.db);
-    const source = upload ? local : remote;
-    const target = upload ? remote : local;
-    // 按方案 ID 比对，另一套方案有密钥并不能保护本方案。缺失的方案也会被整体替换掉。
-    const incomingKeys = new Set(source.models?.profiles.filter((p) => p.apiKey.trim()).map((p) => p.id));
-    const keysAtRisk = source.models && target.models
-      ? target.models.profiles.filter((p) => p.apiKey.trim() && !incomingKeys.has(p.id)).length
-      : 0;
-    const wouldClearKeys = keysAtRisk > 0;
-    const defaults = {
-      models: !!source.models && !wouldClearKeys && local.models.profiles.length <= 100,
-      // 新设备上的空分组不应默认清空另一端的手动设置。
-      playlistGroups: !!source.playlistGroups &&
-        (Object.keys(source.playlistGroups).length > 0 || !Object.keys(target.playlistGroups || {}).length),
-      ignoredTracks: false,
-    };
-    return {
-      upload, creating: !prior, updatedAt: file?.updatedAt, local: summary(local), remote: summary(remote),
-      defaults, wouldClearKeys, keysAtRisk,
-      apply: async (selection, confirmation) => {
-        if (!prior && confirmation !== phrase) throw new SyncError('两次输入的同步口令不一致');
-        const keys = SECTIONS.filter((key) => selection[key] && Object.hasOwn(source, key));
-        if (!keys.length) throw new SyncError('请至少选择一项可同步的配置');
-        if (keys.includes('models') && local.models.profiles.length > 100) throw new SyncError('模型方案超过 100 个，请取消勾选此项');
-        if (keys.includes('ignoredTracks') && local.ignoredTracks.length > 2000) throw new SyncError('忽略清单超过 2000 首，请取消勾选此项');
-        if (!upload && (await dav.read())?.text !== prior.text) throw new SyncError('云端配置已变化，请重新预览后再下载');
-        const current = await readLocal(this.db);
-        if (keys.some((key) => JSON.stringify(current[key]) !== JSON.stringify(local[key]))) {
-          throw new SyncError('本机配置已变化，请重新预览');
-        }
-        const selected = sections(Object.fromEntries(keys.map((key) => [key, source[key]])));
-        if (upload) {
-          // 未选的云端部分原样保留，例如只更新分组时不能清空另一台设备保存的方案。
-          const content = { updatedAt: Date.now(), config: { ...remote, ...selected } };
-          await dav.write(await encryptConfig(content, phrase, 'settings'), prior);
-          return;
-        }
-        return this.db.restoreConfig(selected);
-      },
-    };
-  }
-}
-
-__exports.ConfigSync = ConfigSync;
-
-});
-
 __define("./ui/CloudSync.js", (__require, __exports) => {
 const { ConfigSync } = __require("./sync/config.js");
 const { SyncError } = __require("./sync/webdav.js");
@@ -5041,7 +5182,10 @@ const SECTIONS = [
 
 function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload }) {
   const { ref, reactive, h, onMounted } = ctx.vue;
-  const sync = new ConfigSync(ctx, service.db);
+  const sync = service.configSync || new ConfigSync(ctx, service.db);
+  const meta = ref({});
+  const refresh = async () => { meta.value = await sync.status() || {}; };
+  const date = (value) => new Date(value).toLocaleString('zh-CN');
   const empty = () => ({ address: '', username: '', password: '' });
   const connection = reactive(empty());
   const phrase = ref('');
@@ -5069,7 +5213,14 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
   };
 
   onMounted(() => run('读取中…', async () => {
-    saved.value = locked.value = await sync.hasConnection();
+    saved.value = await sync.hasConnection();
+    await refresh();
+    locked.value = saved.value && !sync.session;
+    if (sync.session) {
+      Object.assign(connection, sync.session.connection);
+      phrase.value = sync.session.phrase;
+      remember.value = true;
+    }
   }));
 
   const resetPreview = () => {
@@ -5078,6 +5229,7 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
     status.value = null;
   };
   const lock = () => {
+    sync.lock();
     Object.assign(connection, empty());
     phrase.value = '';
     locked.value = saved.value;
@@ -5086,9 +5238,12 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
     Object.assign(connection, await sync.unlock(phrase.value));
     locked.value = false;
     remember.value = true;
+    const current = await sync.checkRemote();
+    notify(current ? '已解锁，云端版本未变化' : '云端版本有变化，请下载预览并核对差异', !current);
   });
   const forget = () => run('清除中…', async () => {
     await sync.forget();
+    await refresh();
     saved.value = remember.value = false;
     lock();
     notify('已清除本机保存的连接，云端文件保留');
@@ -5097,9 +5252,9 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
     await sync.test(connection);
     notify('连接成功，可以访问目录');
   });
-  const prepare = (direction) => run('正在读取配置…', async () => {
+  const prepare = (direction, version = null) => run('正在读取配置…', async () => {
     if (hasChanges.value) throw new SyncError('请先保存本机设置再同步');
-    const plan = await sync.preview(direction, { ...connection }, phrase.value);
+    const plan = await sync.preview(direction, { ...connection }, phrase.value, version);
     Object.assign(selection, plan.defaults);
     preview.value = plan;
   });
@@ -5111,6 +5266,7 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
     const repeated = confirmation.value;
     resetPreview();
     const settings = await plan.apply(selection, repeated);
+    await refresh();
     if (settings) {
       service.kugou.updateSettings(settings);
       await reload();
@@ -5126,8 +5282,8 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
         return;
       }
     }
-    if (saved.value) lock();
-    else phrase.value = '';
+    if (saved.value && !sync.session) lock();
+    if (!saved.value) phrase.value = '';
     notify(result);
   });
 
@@ -5145,8 +5301,13 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
       h('strong', { class: 'aips-cloud-title' }, [icon('webdav', 19), 'WebDAV']),
       saved.value ? button('忘记连接', forget) : button('测试连接', test),
     ]),
-    locked.value ? hint('连接信息已在本机加密保存，输入同步口令即可解锁。') : null,
-    ...(!locked.value ? [
+    meta.value.syncedAt ? h('div', { class: 'aips-cloud-state' }, [
+      h('strong', null, saved.value ? (locked.value ? '已锁定' : '已解锁') : '手动同步'),
+      h('span', null, '上次' + meta.value.action + '成功 · ' + date(meta.value.syncedAt)),
+      h('span', null, '云端版本 · ' + date(meta.value.updatedAt)),
+    ]) : null,
+    locked.value ? hint('连接信息已在本机加密保存。每次启动后解锁一次，即可检查云端更新。') : null,
+    ...(!locked.value && !sync.session ? [
       input('目录地址', '填写已创建的 HTTPS 目录地址', connection.address, (v) => {
         connection.address = v;
         connection.password = '';
@@ -5156,16 +5317,24 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
         input('WebDAV 密码', '建议使用应用密码', connection.password, (v) => { connection.password = v; }),
       ]),
     ] : []),
-    phraseField(),
+    !sync.session ? phraseField() : null,
+    saved.value && !locked.value ? h('label', { class: 'aips-cloud-option' }, [
+      h('input', {
+        type: 'checkbox', checked: !!meta.value.auto, disabled: !meta.value.scope?.length,
+        onChange: (e) => run('更新中…', async () => { await sync.setAuto(e.target.checked); await refresh(); }),
+      }), '保存设置时自动上传上次选中的模型和分组',
+    ]) : null,
     !locked.value && !saved.value ? h('label', { class: 'aips-cloud-option' }, [
       h('input', { type: 'checkbox', checked: remember.value, onChange: (e) => { remember.value = e.target.checked; } }),
       '同步成功后，在本机加密保存连接信息',
     ]) : null,
-    !locked.value ? hint('模型方案含 API Key 和接口地址。配置在本机加密后上传，口令仅由你保管，遗忘后无法解密。') : null,
+    !locked.value ? hint(sync.session ? '自动上传不包含忽略清单。云端有变化时会暂停上传，恢复历史版本后需重新开启。'
+      : '模型方案含 API Key 和接口地址。配置在本机加密后上传，口令仅由你保管，遗忘后无法解密。') : null,
     !locked.value && hasChanges.value ? h('span', { class: 'aips-muted' }, '请先保存本机的设置改动。') : null,
     h('div', { class: 'aips-cloud-actions' }, locked.value
       ? [button('解锁连接', unlock, { class: 'aips-btn-primary' })]
       : [
+          sync.session ? button('锁定', () => { lock(); status.value = null; }) : null,
           saved.value ? button('测试连接', test) : null,
           button('上传到云端', () => prepare('upload'), { icon: 'upload', disabled: hasChanges.value }),
           button('从云端下载', () => prepare('download'), { icon: 'download', disabled: hasChanges.value }),
@@ -5174,13 +5343,23 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
 
   const renderPreview = (plan) => {
     const { upload, creating, updatedAt, local, remote } = plan;
+    const changes = plan.changes().filter((row) => row.section !== 'ignoredTracks' || selection.ignoredTracks);
     return [
       h('div', { class: 'aips-settings-tools' }, [
         h('strong', { class: 'aips-cloud-title' }, [
           icon(upload ? 'upload' : 'download', 19), upload ? '本机 → 云端' : '云端 → 本机',
         ]),
-        h('span', { class: 'aips-text-xs' }, creating ? '首次上传' : '云端更新于 ' + new Date(updatedAt).toLocaleString('zh-CN')),
+        h('span', { class: 'aips-text-xs' }, creating ? '首次上传' : '云端更新于 ' + date(updatedAt)),
       ]),
+      plan.conflict ? h('div', { role: 'alert', class: 'aips-text-danger' }, '云端已变化，请核对差异再确认。') : null,
+      !upload && plan.history.length ? h('label', { class: 'aips-field' }, ['选择恢复版本',
+        h('select', { class: 'aips-input', 'aria-label': '选择恢复版本', value: plan.version || '',
+          onChange: (e) => prepare('download', Number(e.target.value) || null) }, [
+          h('option', { value: '' }, '云端最新版本'),
+          ...plan.history.map((v) => h('option', { value: v.updatedAt },
+            date(v.updatedAt) + ' · ' + (v.models || '无方案') + ' · 分组 ' + (v.playlistGroups || '无'))),
+        ]),
+      ]) : null,
       h('div', { class: 'aips-settings-list' }, [
         h('div', { class: 'aips-cloud-row aips-list-head' }, [
           h('span', null, '同步内容'), h('span', null, '本机'), h('span', null, '云端'),
@@ -5195,6 +5374,14 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
           h('span', null, local[key]), h('span', null, remote[key] ?? '未上传'),
         ])),
       ]),
+      changes.length ? h('details', { class: 'aips-cloud-diff' }, [
+        h('summary', null, '查看 ' + changes.length + ' 项配置差异'),
+        h('div', { class: 'aips-settings-list' }, [
+          h('div', { class: 'aips-cloud-row aips-list-head' }, ['项目', '本机', '云端'].map((s) => h('span', null, s))),
+          ...changes.map((row) => h('div', { class: 'aips-cloud-row' },
+            [row.label, row.local, row.remote].map((s) => h('span', null, s)))),
+        ]),
+      ]) : h('span', { class: 'aips-muted' }, '当前配置无差异'),
       plan.wouldClearKeys ? h('div', { class: 'aips-text-danger', role: 'alert' },
         '勾选模型方案会清除' + (upload ? '云端' : '本机') + ' ' + plan.keysAtRisk +
         ' 个方案的 API Key。来源中缺少对应方案或密钥，已默认取消勾选。') : null,
@@ -5204,7 +5391,7 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
       creating ? input('再次输入同步口令', '请妥善保管，遗忘后无法找回', confirmation.value, (v) => { confirmation.value = v; }) : null,
       h('div', { class: 'aips-cloud-actions' }, [
         button('返回', resetPreview),
-        button(upload ? '确认上传' : '确认应用到本机', confirm, {
+        button(upload ? '确认上传' : plan.version ? '确认恢复到本机' : '确认应用到本机', confirm, {
           icon: 'check', class: 'aips-btn-primary', disabled: !Object.values(selection).some(Boolean),
         }),
       ]),
@@ -5213,6 +5400,18 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
 
   return {
     busy, resetPreview,
+    async afterSave() {
+      try {
+        if (await sync.afterSave()) {
+          await refresh();
+          ctx.toast.success('设置已加密上传');
+        }
+      } catch (err) {
+        const message = err instanceof SyncError ? err.message : '本机设置已保存，自动上传未完成';
+        notify(message, true);
+        ctx.toast.warning(message);
+      }
+    },
     render: () => h('section', { class: 'aips-settings-pane aips-connection aips-cloud-sync' }, [
       ...(preview.value ? renderPreview(preview.value) : renderForm()),
       busy.value || status.value ? h('div', {
@@ -5362,6 +5561,7 @@ function createSettingsPanel(ctx, service) {
           }
           markSaved();
           ctx.toast.success('设置已保存，下次整理时生效');
+          await cloud.afterSave();
         } catch (err) {
           ctx.toast.danger(`保存失败：${err?.message || String(err)}`);
         } finally {

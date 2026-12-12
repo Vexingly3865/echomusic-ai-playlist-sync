@@ -7,11 +7,13 @@ import { buildTrainingDataset, LocalPlaylistModel } from './classifier/localMode
 import { ClassificationOrchestrator } from './classifier/index.js';
 import { LlmClient } from './classifier/llmClient.js';
 import { executeSyncPlan, rollbackSyncRun } from './sync/runner.js';
+import { ConfigSync } from './sync/config.js';
 
 export class AiPlaylistSyncService {
   constructor(ctx) {
     this.ctx = ctx;
     this.db = new PluginDatabase(ctx);
+    this.configSync = new ConfigSync(ctx, this.db);
     this.kugou = new KugouClient(ctx);
     this.llmClient = new LlmClient(ctx);
     this.localModel = new LocalPlaylistModel();
@@ -23,9 +25,12 @@ export class AiPlaylistSyncService {
     await this.db.open();
     const settings = await this.db.getSettings();
     this.kugou.updateSettings(settings);
+    const sync = await this.configSync.status().catch(() => ({}));
+    if (sync.auto) this.ctx.toast.info('云同步待解锁，请在设置中输入同步口令以检查更新');
   }
 
   async dispose() {
+    this.configSync.lock();
     await this.db.close();
   }
 
