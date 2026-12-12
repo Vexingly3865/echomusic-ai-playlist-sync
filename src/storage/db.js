@@ -1,4 +1,4 @@
-import { DB_NAME, DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, KNOWN_PLAYLIST_PRESETS } from '../constants.js';
+import { DB_NAME, DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, KNOWN_PLAYLIST_PRESETS, PLAYLIST_GROUPS } from '../constants.js';
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS kv_store (
@@ -281,11 +281,11 @@ export class PluginDatabase {
 
   /**
    * 将云端实时拉取到的【AI】歌单与本地画像合并：
-   * - 全部维度、独占特性均从歌单名与歌单间曲目重合度自动推导，无需用户手动配置语义或提示词；
+   * - 手动分组优先，未指定时从歌单名与歌单间曲目重合度自动推导；
    * - 若某歌单曲目数 >= 3 且与其他所有【AI】歌单的重合率 < 5%（例如独立专题歌单），自动识别为独占歌单；
    * - 若年代歌单尚未锁定置顶曲目，自动记录当前前 N 首（默认 3 首）为置顶代表曲。
    */
-  async syncPlaylistProfilesFromRemote(remotePlaylists, defaultEraPinCount = 3) {
+  async syncPlaylistProfilesFromRemote(remotePlaylists, defaultEraPinCount = 3, playlistGroups = {}) {
     const existingList = await this.getPlaylistProfiles();
     const byId = new Map(existingList.map((p) => [String(p.listId), p]));
 
@@ -333,8 +333,10 @@ export class PluginDatabase {
             ? 'era'
             : 'scene';
 
-      let pinnedTracks = old?.pinnedTracks || [];
-      const targetPinCount = preset?.pinCount ?? (inferredGroup === 'era' ? defaultEraPinCount : 0);
+      const manualGroup = playlistGroups?.[id];
+      const group = Object.hasOwn(PLAYLIST_GROUPS, manualGroup) ? manualGroup : inferredGroup;
+      let pinnedTracks = group === 'era' ? old?.pinnedTracks || [] : [];
+      const targetPinCount = group === 'era' ? (preset?.pinCount || defaultEraPinCount) : 0;
       if (pinnedTracks.length === 0 && targetPinCount > 0 && tracks.length > 0) {
         pinnedTracks = tracks.slice(0, targetPinCount).map((t) => ({
           trackKey: t.trackKey,
@@ -351,8 +353,8 @@ export class PluginDatabase {
         listId: id,
         globalId: rp.globalId || old?.globalId || '',
         name: rp.name,
-        dimensionGroup: inferredGroup,
-        isExclusive: autoExclusive,
+        dimensionGroup: group,
+        isExclusive: group === 'exclusive',
         enabled: true,
         description: '',
         keywords: [],
@@ -570,7 +572,8 @@ export class PluginDatabase {
 
   async deleteLlmProfile(id) {
     await this._ensureOpen();
-    await this.db.run('DELETE FROM llm_profiles WHERE id = ?', [String(id)]);
+    const res = await this.db.run('DELETE FROM llm_profiles WHERE id = ?', [String(id)]);
+    if (!res?.ok) throw new Error(res?.error || '删除模型方案失败');
   }
 
   // ---------- User Feedback & Sync Logs ----------
@@ -680,7 +683,7 @@ export class PluginDatabase {
   async getSyncRuns(limit = 30) {
     await this._ensureOpen();
     const res = await this.db.all('SELECT * FROM sync_runs ORDER BY started_at DESC', [], { limit });
-    if (!res?.ok) return [];
+    if (!res?.ok) throw new Error(res?.error || '无法读取整理记录');
     return res.rows.map((r) => ({
       runId: r.run_id,
       startedAt: Number(r.started_at),
@@ -699,23 +702,33 @@ export class PluginDatabase {
 
   async getSyncRunItems(runId) {
     await this._ensureOpen();
-    const res = await this.db.all(
-      'SELECT * FROM sync_run_items WHERE run_id = ? ORDER BY id ASC',
-      [String(runId)],
-      { limit: 5000 }
-    );
-    if (!res?.ok) return [];
-    return res.rows.map((r) => ({
-      id: r.id,
-      runId: r.run_id,
-      action: r.action,
-      listId: r.list_id,
-      listName: r.list_name,
-      trackKey: r.track_key,
-      track: safeParse(r.track_json, {}),
-      status: r.status,
-      error: r.error || '',
-      createdAt: Number(r.created_at),
-    }));
+    // 大批次按主键顺序分段读取，避免详情与撤销只拿到前一页。
+    const items = [];
+    const limit = 1000;
+    let lastId = 0;
+    while (true) {
+      const res = await this.db.all(
+        'SELECT * FROM sync_run_items WHERE run_id = ? AND id > ? ORDER BY id ASC',
+        [String(runId), lastId],
+        { limit }
+      );
+      if (!res?.ok) throw new Error(res?.error || '无法读取本次整理明细');
+      for (const r of res.rows) {
+        items.push({
+          id: r.id,
+          runId: r.run_id,
+          action: r.action,
+          listId: r.list_id,
+          listName: r.list_name,
+          trackKey: r.track_key,
+          track: safeParse(r.track_json, {}),
+          status: r.status,
+          error: r.error || '',
+          createdAt: Number(r.created_at),
+        });
+      }
+      if (res.rows.length < limit) return items;
+      lastId = items[items.length - 1].id;
+    }
   }
 }

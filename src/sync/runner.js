@@ -162,6 +162,7 @@ export async function executeSyncPlan({
 
   const signal = taskHandle.signal;
   const runItemsLog = [];
+  let itemsSaved = false;
   let actualRemove = 0;
   let actualAdd = 0;
   let completedOps = 0;
@@ -192,6 +193,10 @@ export async function executeSyncPlan({
     // 0. 写入永久忽略清单（立即本地持久化）
     for (const ign of plan.ignoreEntries || []) {
       await db.addIgnoredTrack(ign.track, ign.reason || '用户标记仅留我喜欢');
+      runItemsLog.push({
+        runId, action: 'ignore', listId: '', listName: '',
+        trackKey: ign.track.trackKey, track: ign.track, status: 'ok',
+      });
     }
 
     // 1. 执行前快照漂移与熔断二次校验（TOCTOU 防护）
@@ -358,6 +363,7 @@ export async function executeSyncPlan({
       await db.recordUserFeedbackBatch(plan.feedbackEntries);
     }
     await db.appendSyncRunItems(runItemsLog);
+    itemsSaved = true;
 
     likedCountAfter = likedCountBefore;
     await db.setLastLikedCount(likedCountAfter);
@@ -387,10 +393,10 @@ export async function executeSyncPlan({
         : [],
     });
 
-    return { ok: true, runId, actualRemove, actualAdd, failedAdds };
+    return { ok: true, runId, actualRemove, actualAdd, failedAdds, items: runItemsLog };
   } catch (err) {
     const isAborted = err?.name === 'AbortError' || signal.aborted;
-    await db.appendSyncRunItems(runItemsLog).catch(() => {});
+    if (!itemsSaved) await db.appendSyncRunItems(runItemsLog).catch(() => {});
     await db.finishSyncRun(runId, {
       status: isAborted ? 'aborted' : 'error',
       likedCountAfter: likedCountBefore,
@@ -413,7 +419,7 @@ export async function executeSyncPlan({
  */
 export async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings }) {
   const items = await db.getSyncRunItems(runId);
-  const okItems = items.filter((i) => i.status === 'ok');
+  const okItems = items.filter((i) => i.status === 'ok' && (i.action === 'add' || i.action === 'remove'));
   if (okItems.length === 0) {
     throw new Error('该同步批次没有可回滚的成功记录');
   }

@@ -3,6 +3,7 @@ export const DB_NAME = 'sync-db';
 
 export const DEFAULT_SETTINGS = {
   prefix: '【AI】',
+  playlistGroups: {}, // 按歌单 ID 保存手动分组，未指定则自动识别
   classifierMode: 'cloud', // 'cloud' | 'local'
   circuitBreakerDropRatio: 0.2,
   batchSizeAdd: 35,
@@ -20,8 +21,7 @@ export const DEFAULT_SETTINGS = {
 };
 
 /**
- * 针对常见分类歌单的初始维度与语义预设；
- * 所有用户自建的【AI】歌单都会被动态识别，并可在设置页自由修改维度、独占开关与语义定义。
+ * 常见分类歌单的自动分组预设。用户手动指定的分组优先。
  */
 export const KNOWN_PLAYLIST_PRESETS = {
   '【AI】工作': {
@@ -67,6 +67,8 @@ export const KNOWN_PLAYLIST_PRESETS = {
     pinCount: 3,
   },
 };
+
+export const PLAYLIST_GROUPS = { scene: '场景', era: '年代', exclusive: '独占专题' };
 
 export const DIMENSION_LABELS = {
   scene: '场景维度',

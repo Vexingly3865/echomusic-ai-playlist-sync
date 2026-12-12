@@ -372,10 +372,22 @@ export class KugouClient {
   async deleteTracksRaw(listId, fileIds, signal) {
     if (!fileIds.length) return { status: 1 };
     const joined = fileIds.map((id) => String(id)).join(',');
-    return this._callWithVerify(
+    const res = await this._callWithVerify(
       () => this.ctx.kugou.playlist.deletePlaylistTrack(String(listId), joined),
       signal
     );
+    // 酷狗的业务错误也可能正常返回。只有明确成功才能更新本地红心、计数和撤销记录。
+    const replies = [res, res?.data].filter((r) => r && typeof r === 'object');
+    const failed = replies.find((r) => !isApiOk(r) || r.ok === false || r.success === false);
+    const confirmed = replies.some((r) =>
+      r.status != null || r.error_code != null || r.errcode != null || r.ok === true || r.success === true
+    );
+    if (failed || !confirmed) {
+      const code = failed?.error_code ?? failed?.errcode;
+      const reason = failed?.msg || failed?.message || failed?.error || res?.msg || '酷狗未确认删除成功';
+      throw new Error(Number(code) ? `${reason}（错误码 ${code}）` : reason);
+    }
+    return res;
   }
 
   async saveTrackOrderRaw(listId, listVer, orderPairs, type = 0, signal) {

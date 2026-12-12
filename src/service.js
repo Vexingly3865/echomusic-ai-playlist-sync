@@ -35,13 +35,38 @@ export class AiPlaylistSyncService {
     return profiles.find((p) => p.id === activeId) || profiles[0] || DEFAULT_LLM_PROFILE;
   }
 
+  // 设置页只需要歌单目录，不加载曲目或调用分类引擎。
+  async getPlaylistCatalog(prefix, signal = null) {
+    const userId = await this.kugou.getCurrentUserId(signal);
+    const catalog = await this.kugou.getAllUserPlaylists(signal);
+    const owned = this.kugou.classifyOwnedPlaylists(catalog, userId, prefix);
+    // 只刷新目录、还没有执行过扫描时，重新打开设置也能看到这些歌单。
+    await this.db.setKv('playlist_catalog', owned.aiPlaylists.map(({ listId, name, count }) => ({ listId, name, count })));
+    return { userId, ...owned };
+  }
+
+  async getPlaylistGroupOptions(refresh = false) {
+    const profiles = this.lastSnapshot?.profiles ?? await this.db.getPlaylistProfiles();
+    const lastGroups = new Map(profiles.map((p) => [p.listId, p.dimensionGroup]));
+    let catalog;
+    if (refresh) {
+      const { prefix } = await this.db.getSettings();
+      catalog = (await this.getPlaylistCatalog(prefix)).aiPlaylists;
+    } else {
+      catalog = await this.db.getKv('playlist_catalog', profiles);
+    }
+    return catalog.map((p) => ({
+      listId: p.listId, name: p.name, count: p.count ?? p.lastCount, lastGroup: lastGroups.get(p.listId),
+    }));
+  }
+
   /**
    * 完整只读扫描：
    * 1. 拉取用户歌单与全部『我喜欢』/『【AI】』歌单曲目（校验 list_ver 一致性）
    * 2. 合并/初始化本地歌单画像（维度分组、独占开关、语义描述、置顶代表曲）
    * 3. 提取曲目特征（可选增量补齐专辑简介缓存）并用已分类歌曲训练本地模型
    * 4. 计算多维度 + 独占互斥 + 永久忽略 Diff
-   * 5. 按所选模式（cloud / hybrid / local）运行分类推荐
+   * 5. 按所选模式（cloud / local）运行分类推荐
    */
   async scanAndPreview(onStatus = null, signal = null) {
     const settings = await this.db.getSettings();
@@ -52,13 +77,7 @@ export class AiPlaylistSyncService {
     };
 
     report('正在验证酷狗登录态并拉取歌单目录...');
-    const userId = await this.kugou.getCurrentUserId(signal);
-    const catalog = await this.kugou.getAllUserPlaylists(signal);
-    const { liked, aiPlaylists, otherOwned } = this.kugou.classifyOwnedPlaylists(
-      catalog,
-      userId,
-      settings.prefix
-    );
+    const { userId, liked, aiPlaylists, otherOwned } = await this.getPlaylistCatalog(settings.prefix, signal);
 
     report(`正在分页读取『我喜欢』(${liked.count} 首) 与 ${aiPlaylists.length} 张【AI】歌单...`);
     const likedData = await this.kugou.readPlaylistTracks(liked.listId, liked.name, signal);
@@ -77,7 +96,8 @@ export class AiPlaylistSyncService {
     // 同步本地歌单画像
     const profiles = await this.db.syncPlaylistProfilesFromRemote(
       aiLoaded,
-      settings.defaultPinCountForEra ?? 3
+      settings.defaultPinCountForEra ?? 3,
+      settings.playlistGroups
     );
     const ignoredTracks = await this.db.getIgnoredTracks();
     const lastLikedCount = await this.db.getLastLikedCount();
@@ -199,6 +219,7 @@ export class AiPlaylistSyncService {
     this.lastSnapshot = {
       scannedAt: Date.now(),
       userId,
+      playlistGroups: { ...settings.playlistGroups },
       liked: { ...liked, listVer: likedData.listVer, tracks: likedData.tracks },
       aiPlaylists: aiLoaded,
       otherOwned,
@@ -222,6 +243,7 @@ export class AiPlaylistSyncService {
   async reclassifyItemsWithLlm(items) {
     if (!this.lastSnapshot) throw new Error('请先执行扫描');
     const settings = await this.db.getSettings();
+    this.checkPreviewGroups(settings);
     const llmProfile = await this.getActiveLlmProfile(settings);
     return this.orchestrator.reclassifySelectedWithLlm({
       items,
@@ -263,6 +285,7 @@ export class AiPlaylistSyncService {
     if (!this.lastSnapshot) throw new Error('请先执行扫描并预览');
     const snap = this.lastSnapshot;
     const settings = await this.db.getSettings();
+    this.checkPreviewGroups(settings);
     const profileById = new Map(snap.profiles.map((p) => [String(p.listId), p]));
 
     // 组装按目标歌单分组的待新增曲目 + 忽略清单 + 用户反馈
@@ -320,6 +343,13 @@ export class AiPlaylistSyncService {
       settings,
       onNavigateDetail,
     });
+  }
+
+  checkPreviewGroups(settings) {
+    const snap = this.lastSnapshot;
+    if (snap.profiles.some((p) => snap.playlistGroups?.[p.listId] !== settings.playlistGroups?.[p.listId])) {
+      throw new Error('歌单分组已更改，请重新点击「一键整理歌单」并确认最新预览');
+    }
   }
 
   // ---------- 批次撤销 ----------

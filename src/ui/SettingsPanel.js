@@ -1,151 +1,133 @@
-import { DEFAULT_LLM_PROFILE } from '../constants.js';
+import { DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, PLAYLIST_GROUPS } from '../constants.js';
+import { splitArtistAndTitle } from '../classifier/features.js';
+
+const PROVIDERS = {
+  OpenAI: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+  DeepSeek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  Gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash' },
+  Ollama: { baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b' },
+};
+
+const ICONS = {
+  sliders: 'M4 7h7m4 0h5M4 17h3m4 0h9M15 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0ZM11 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z',
+  refresh: 'M20 10a8 8 0 0 0-14-3L4 10m0-5v5h5M4 14a8 8 0 0 0 14 3l2-3m0 5v-5h-5',
+  check: 'm5 12 4 4L19 6',
+  scene: 'M4 10v4m4-8v12m4-15v18m4-14v10m4-7v4',
+  era: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0ZM6 12a6 6 0 0 1 6-6m6 6a6 6 0 0 1-6 6',
+  exclusive: 'm12 3 2.8 5.8 6.3.9-4.6 4.5 1.1 6.3L12 17.6l-5.6 2.9 1.1-6.3L3 9.7l6.2-.9Z',
+  music: 'M9 17V6l11-2v11M9 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm11-2a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
+  cloud: 'M10 4c1 5 2 6 7 7-5 1-6 2-7 7-1-5-2-6-7-7 5-1 6-2 7-7ZM19 3v4m2-2h-4m1 10v6m-3-3h6',
+  local: 'M5 4h14q2 0 2 2v9q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM9 21h6m-3-4v4',
+  info: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 11v5m0-9v.25',
+  plus: 'M5 12h14M12 5v14',
+  trash: 'M4 6h16M9 6V3h6v3m3 0-1 15H7L6 6m4 4v7m4-7v7',
+  eye: 'M2 12q10-16 20 0-10 16-20 0ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
+  hidden: 'm3 3 18 18M9 5q7-2 13 7l-3 4M5 8l-3 4q6 9 14 7M10 10a3 3 0 0 0 4 4',
+};
 
 export function createSettingsPanel(ctx, service) {
   const { defineComponent, ref, reactive, computed, onMounted, h } = ctx.vue;
+  const icon = (name, size = 16) => h('svg', {
+    viewBox: '0 0 24 24', width: size, height: size, fill: 'none', stroke: 'currentColor',
+    'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
+  }, [h('path', { d: ICONS[name] })]);
+  const button = (label, onClick, opts = {}) => h('button', {
+    type: 'button', class: ['aips-btn', opts.class], onClick, disabled: !!opts.disabled,
+    title: opts.title, 'aria-label': opts.title,
+  }, [opts.icon ? icon(opts.icon) : null, label]);
+  const hint = (text) => h('div', { class: 'aips-setting-hint' }, [icon('info'), h('span', null, text)]);
 
   return defineComponent({
     name: 'AiPlaylistSyncSettings',
     setup() {
       const loading = ref(true);
+      const loadError = ref('');
       const saving = ref(false);
-      const testingLlm = ref(false);
-      const testState = reactive({ status: '', message: '' }); // '' | 'ok' | 'err'
-      const fetchingModels = ref(false);
-      const fetchModelStatus = ref('');
-      const remoteModels = ref([]);
-      const modelFilter = ref('');
-      const showApiKey = ref(false);
-
-      const settings = reactive({
-        prefix: '【AI】',
-        classifierMode: 'cloud',
-        circuitBreakerDropRatio: 0.2,
-        batchSizeAdd: 35,
-        batchSizeDel: 40,
-        throttleMinMs: 300,
-        throttleMaxMs: 600,
-        localThreshold: 0.42,
-        llmBatchSize: 18,
-        fewShotPerTrack: 4,
-        fetchAlbumIntro: true,
-        autoProtectPinned: true,
-        defaultPinCountForEra: 3,
-        activeLlmProfileId: 'default-openai',
-      });
-
-      const llmProfiles = ref([]);
-      const editingLlm = reactive({ ...DEFAULT_LLM_PROFILE });
+      const tab = ref('groups');
+      const settings = reactive({ ...DEFAULT_SETTINGS, playlistGroups: {} });
+      const playlists = ref([]);
+      const fetchingPlaylists = ref(false);
       const ignoredTracks = ref([]);
-
-      const loadCachedModels = async (profileId) => {
-        const cached = await service.db.getKv(`remote_models:${profileId}`, []);
-        remoteModels.value = Array.isArray(cached) ? cached : [];
-        modelFilter.value = '';
-        fetchModelStatus.value = remoteModels.value.length ? `已缓存 ${remoteModels.value.length} 个模型` : '';
+      const ignoredQuery = ref('');
+      const profiles = ref([]);
+      const active = computed(() => profiles.value.find((p) => p.id === settings.activeLlmProfileId));
+      const savedProfiles = reactive(new Map());
+      const savedOptions = ref('');
+      const options = () => ({
+        classifierMode: settings.classifierMode,
+        playlistGroups: { ...settings.playlistGroups },
+        activeLlmProfileId: settings.activeLlmProfileId,
+      });
+      const hasChanges = computed(() =>
+        JSON.stringify(options()) !== savedOptions.value || profiles.value.length !== savedProfiles.size ||
+        profiles.value.some((p) => JSON.stringify(p) !== savedProfiles.get(p.id))
+      );
+      const markSaved = () => {
+        savedProfiles.clear();
+        for (const p of profiles.value) savedProfiles.set(p.id, JSON.stringify(p));
+        savedOptions.value = JSON.stringify(options());
       };
 
-      const filteredRemoteModels = computed(() => {
+      const showApiKey = ref(false);
+      const testing = ref(false);
+      const testResult = ref(null);
+      const fetchingModels = ref(false);
+      const remoteModels = ref([]);
+      const modelFilter = ref('');
+      const filteredModels = computed(() => {
         const q = modelFilter.value.trim().toLowerCase();
-        const base = remoteModels.value;
-        if (!q) return base;
-        return base.filter((m) => m.toLowerCase().includes(q));
+        return remoteModels.value.filter((m) => m.toLowerCase().includes(q));
       });
+
+      const resetConnection = () => {
+        showApiKey.value = false;
+        testResult.value = null;
+        modelFilter.value = '';
+        remoteModels.value = [];
+      };
+
+      const selectProfile = async (id) => {
+        resetConnection();
+        settings.activeLlmProfileId = id;
+        const cached = await service.db.getKv(`remote_models:${id}`, []);
+        if (id === active.value?.id && Array.isArray(cached)) remoteModels.value = cached;
+      };
 
       const loadAll = async () => {
         loading.value = true;
+        loadError.value = '';
         try {
           const s = await service.db.getSettings();
-          Object.assign(settings, s);
+          Object.assign(settings, s, { playlistGroups: { ...s.playlistGroups } });
           if (settings.classifierMode !== 'local') settings.classifierMode = 'cloud';
-          llmProfiles.value = await service.db.getLlmProfiles();
-          const active =
-            llmProfiles.value.find((p) => p.id === settings.activeLlmProfileId) ||
-            llmProfiles.value[0] ||
-            DEFAULT_LLM_PROFILE;
-          Object.assign(editingLlm, active);
-          await loadCachedModels(editingLlm.id);
+          profiles.value = await service.db.getLlmProfiles();
+          if (!profiles.value.length) profiles.value = [{ ...DEFAULT_LLM_PROFILE }];
+          await selectProfile(active.value?.id || profiles.value[0].id);
           ignoredTracks.value = await service.db.getIgnoredTracks();
+          playlists.value = await service.getPlaylistGroupOptions();
+          if (!playlists.value.length && settings.classifierMode === 'cloud') tab.value = 'engine';
+          markSaved();
+        } catch (err) {
+          loadError.value = err?.message || String(err);
         } finally {
           loading.value = false;
         }
       };
-
       onMounted(loadAll);
 
-      const handleSelectLlm = async (id) => {
-        settings.activeLlmProfileId = id;
-        const hit = llmProfiles.value.find((p) => p.id === id);
-        if (hit) Object.assign(editingLlm, hit);
-        testState.status = '';
-        testState.message = '';
-        await loadCachedModels(editingLlm.id);
-      };
-
-      const handleCreateLlm = () => {
-        const id = `llm-${Date.now()}`;
-        const fresh = {
-          ...DEFAULT_LLM_PROFILE,
-          id,
-          name: `自定义模型 ${llmProfiles.value.length + 1}`,
-          baseUrl: 'https://api.deepseek.com/v1',
-          model: 'deepseek-chat',
-          apiKey: '',
-        };
-        llmProfiles.value = [...llmProfiles.value, fresh];
-        settings.activeLlmProfileId = id;
-        Object.assign(editingLlm, fresh);
-        remoteModels.value = [];
-        modelFilter.value = '';
-        fetchModelStatus.value = '';
-        testState.status = '';
-        testState.message = '';
-      };
-
-      const handleFetchModels = async () => {
-        if (!editingLlm.baseUrl?.trim()) {
-          ctx.toast.warning('请先填写 API Base URL');
-          return;
-        }
-        fetchingModels.value = true;
-        fetchModelStatus.value = '正在拉取远端模型...';
-        try {
-          const res = await service.llmClient.fetchModels({ ...editingLlm });
-          remoteModels.value = res.models;
-          modelFilter.value = '';
-          await service.db.setKv(`remote_models:${editingLlm.id}`, res.models);
-          if (!editingLlm.model && res.models.length > 0) {
-            editingLlm.model = res.models[0];
-          }
-          fetchModelStatus.value = `共 ${res.models.length} 个模型（${res.latencyMs}ms）`;
-          ctx.toast.success(`成功拉取 ${res.models.length} 个远端模型`);
-        } catch (err) {
-          fetchModelStatus.value = err?.message || String(err);
-          ctx.toast.danger(fetchModelStatus.value);
-        } finally {
-          fetchingModels.value = false;
-        }
-      };
-
-      const handleDeleteLlm = async () => {
-        if (llmProfiles.value.length <= 1) {
-          ctx.toast.warning('至少保留一套模型配置');
-          return;
-        }
-        await service.db.deleteLlmProfile(editingLlm.id);
-        llmProfiles.value = llmProfiles.value.filter((p) => p.id !== editingLlm.id);
-        await handleSelectLlm(llmProfiles.value[0].id);
-        await service.db.saveSettings({ activeLlmProfileId: settings.activeLlmProfileId });
-        ctx.toast.success('已删除模型配置');
-      };
-
-      const handleSaveAll = async () => {
+      const save = async () => {
         saving.value = true;
         try {
-          await service.db.saveLlmProfile({ ...editingLlm, temperature: DEFAULT_LLM_PROFILE.temperature, extraSystemPrompt: '' });
-          await service.db.saveSettings({ ...settings });
-          service.kugou.updateSettings({ ...settings });
-          llmProfiles.value = await service.db.getLlmProfiles();
-          ctx.toast.success('全部设置已保存');
+          for (const p of profiles.value) {
+            if (savedProfiles.get(p.id) !== JSON.stringify(p)) await service.db.saveLlmProfile({ ...p });
+          }
+          const updated = await service.db.saveSettings(options());
+          service.kugou.updateSettings(updated);
+          for (const id of savedProfiles.keys()) {
+            if (!profiles.value.some((p) => p.id === id)) await service.db.deleteLlmProfile(id);
+          }
+          markSaved();
+          ctx.toast.success('设置已保存，下次整理时生效');
         } catch (err) {
           ctx.toast.danger(`保存失败：${err?.message || String(err)}`);
         } finally {
@@ -153,307 +135,279 @@ export function createSettingsPanel(ctx, service) {
         }
       };
 
-      const handleTestLlm = async () => {
-        testingLlm.value = true;
-        testState.status = '';
-        testState.message = '正在测试连接...';
+      const refreshPlaylists = async () => {
+        fetchingPlaylists.value = true;
         try {
-          await service.db.saveLlmProfile({ ...editingLlm, temperature: DEFAULT_LLM_PROFILE.temperature });
-          const res = await service.llmClient.testConnection({ ...editingLlm, temperature: DEFAULT_LLM_PROFILE.temperature });
-          testState.status = 'ok';
-          testState.message = `连接成功 · ${res.model} (${res.latencyMs}ms)`;
-          ctx.toast.success('大模型连通性测试成功');
+          playlists.value = await service.getPlaylistGroupOptions(true);
+          if (!playlists.value.length) ctx.toast.info(`没有找到以「${settings.prefix}」开头的自建歌单`);
         } catch (err) {
-          testState.status = 'err';
-          testState.message = `连接失败：${err?.message || String(err)}`;
-          ctx.toast.danger(testState.message);
+          ctx.toast.danger(`刷新歌单失败：${err?.message || String(err)}`);
         } finally {
-          testingLlm.value = false;
+          fetchingPlaylists.value = false;
         }
       };
 
-      const handleRemoveIgnored = async (trackKey) => {
-        await service.db.removeIgnoredTrack(trackKey);
-        ignoredTracks.value = ignoredTracks.value.filter((t) => t.trackKey !== trackKey);
-        ctx.toast.success('已移出永久忽略清单');
+      const createProfile = () => {
+        const id = `llm-${Date.now()}`;
+        profiles.value.push({
+          ...DEFAULT_LLM_PROFILE, ...PROVIDERS.DeepSeek, id, name: `自定义模型 ${profiles.value.length + 1}`,
+        });
+        resetConnection();
+        settings.activeLlmProfileId = id;
       };
 
-      const applyPresetProvider = (preset) => {
-        remoteModels.value = [];
-        modelFilter.value = '';
-        fetchModelStatus.value = '';
-        testState.status = '';
-        testState.message = '';
-        if (preset === 'deepseek') {
-          editingLlm.providerType = 'openai-compatible';
-          editingLlm.baseUrl = 'https://api.deepseek.com/v1';
-          editingLlm.model = 'deepseek-chat';
-        } else if (preset === 'openai') {
-          editingLlm.providerType = 'openai-compatible';
-          editingLlm.baseUrl = 'https://api.openai.com/v1';
-          editingLlm.model = 'gpt-4o-mini';
-        } else if (preset === 'gemini') {
-          editingLlm.providerType = 'openai-compatible';
-          editingLlm.baseUrl = 'https://generativelanguage.googleapis.com/v1beta/openai';
-          editingLlm.model = 'gemini-2.5-flash';
-        } else if (preset === 'ollama') {
-          editingLlm.providerType = 'ollama';
-          editingLlm.baseUrl = 'http://127.0.0.1:11434/v1';
-          editingLlm.model = 'qwen2.5:7b';
-          editingLlm.apiKey = '';
+      const removeProfile = () => {
+        if (profiles.value.length < 2) return;
+        profiles.value = profiles.value.filter((p) => p.id !== settings.activeLlmProfileId);
+        return selectProfile(profiles.value[0].id);
+      };
+
+      const applyPreset = (name) => {
+        resetConnection();
+        const preset = PROVIDERS[name];
+        if (active.value.baseUrl !== preset.baseUrl) active.value.apiKey = '';
+        Object.assign(active.value, preset, { providerType: name === 'Ollama' ? 'ollama' : 'openai-compatible' });
+      };
+
+      const fetchModels = async () => {
+        const profile = { ...active.value };
+        if (!profile.baseUrl.trim()) return ctx.toast.warning('请先填写 API 地址');
+        fetchingModels.value = true;
+        try {
+          const res = await service.llmClient.fetchModels(profile);
+          remoteModels.value = res.models;
+          modelFilter.value = '';
+          if (!active.value.model && res.models.length) active.value.model = res.models[0];
+          await service.db.setKv(`remote_models:${profile.id}`, res.models);
+          ctx.toast.success(`已获取 ${res.models.length} 个模型`);
+        } catch (err) {
+          ctx.toast.danger(`获取模型失败：${err?.message || String(err)}`);
+        } finally {
+          fetchingModels.value = false;
         }
+      };
+
+      const testConnection = async () => {
+        testing.value = true;
+        testResult.value = null;
+        try {
+          const res = await service.llmClient.testConnection({ ...active.value });
+          testResult.value = { ok: true, text: `连接成功 · ${res.latencyMs} ms` };
+        } catch (err) {
+          testResult.value = { ok: false, text: err?.message || String(err) };
+        } finally {
+          testing.value = false;
+        }
+      };
+
+      const removeIgnored = async (trackKey) => {
+        try {
+          await service.db.removeIgnoredTrack(trackKey);
+          ignoredTracks.value = ignoredTracks.value.filter((t) => t.trackKey !== trackKey);
+          ctx.toast.success('已恢复分类，下次整理时生效');
+        } catch (err) {
+          ctx.toast.danger(`恢复失败：${err?.message || String(err)}`);
+        }
+      };
+
+      const renderGroups = () => {
+        const count = playlists.value.length;
+        const manual = playlists.value.filter((p) => settings.playlistGroups[p.listId]).length;
+        return h('section', { class: 'aips-settings-pane' }, [
+          h('div', { class: 'aips-settings-tools' }, [
+            h('span', null, count ? `${count} 张歌单 · ${manual} 张手动分组` : '读取自建歌单后即可设置分组'),
+            button(fetchingPlaylists.value ? '读取中…' : '刷新歌单', refreshPlaylists, {
+              icon: 'refresh', disabled: fetchingPlaylists.value,
+            }),
+          ]),
+          count ? h('div', { class: 'aips-settings-list' }, [
+            h('div', { class: 'aips-playlist-row aips-list-head' }, [
+              h('span', null, '歌单'), h('span', null, '上次分组'), h('span', null, '分组方式'),
+            ]),
+            ...playlists.value.map((p) => {
+              const manualGroup = settings.playlistGroups[p.listId];
+              const group = manualGroup || p.lastGroup;
+              const title = p.name.startsWith(settings.prefix) ? p.name.slice(settings.prefix.length).trim() : p.name;
+              return h('div', { class: 'aips-playlist-row', key: p.listId }, [
+                h('div', { class: 'aips-setting-name', title: p.name }, [
+                  h('span', { class: ['aips-group-icon', `is-${group || 'auto'}`] }, [icon(ICONS[group] ? group : 'music', 18)]),
+                  h('strong', null, title || p.name),
+                  h('span', { class: 'aips-muted aips-text-xs' }, `${p.count} 首`),
+                ]),
+                h('span', { class: 'aips-last-group' }, PLAYLIST_GROUPS[p.lastGroup] || '未扫描'),
+                h('select', {
+                  class: ['aips-input', manualGroup ? 'is-manual' : ''],
+                  'aria-label': `${p.name}的分组`,
+                  value: manualGroup || 'auto',
+                  onChange: (e) => {
+                    if (e.target.value === 'auto') delete settings.playlistGroups[p.listId];
+                    else settings.playlistGroups[p.listId] = e.target.value;
+                  },
+                }, [
+                  h('option', { value: 'auto' }, '自动识别'),
+                  ...Object.entries(PLAYLIST_GROUPS).map(([id, label]) => h('option', { value: id }, label)),
+                ]),
+              ]);
+            }),
+          ]) : h('div', { class: 'aips-settings-empty' }, [
+            icon('music', 30), h('strong', null, '暂无分类歌单'),
+            h('span', null, `在酷狗创建以「${settings.prefix}」开头的歌单，再点「刷新歌单」。`),
+          ]),
+          hint('一首歌可同时归入场景和年代。独占专题（如 FF14）里的歌会在预览确认后从普通歌单移出。'),
+        ]);
+      };
+
+      const renderConnection = () => {
+        const profile = active.value;
+        const field = (key, label, placeholder, extra = {}) => h('input', {
+          class: 'aips-input', 'aria-label': label, value: profile[key], placeholder, spellcheck: false,
+          onInput: (e) => {
+            profile[key] = e.target.value;
+            if (key !== 'name') testResult.value = null;
+            if (key === 'baseUrl') remoteModels.value = [];
+          },
+          ...extra,
+        });
+        return h('fieldset', { class: 'aips-connection', disabled: testing.value || fetchingModels.value }, [
+          h('div', { class: 'aips-profile-row' }, [
+            h('select', {
+              class: 'aips-input', 'aria-label': '当前方案', value: profile.id,
+              onChange: (e) => selectProfile(e.target.value),
+            }, profiles.value.map((p) => h('option', { value: p.id, key: p.id }, p.name || '未命名方案'))),
+            button('新增方案', createProfile, { icon: 'plus' }),
+            button('', removeProfile, { icon: 'trash', title: '删除当前方案', disabled: profiles.value.length < 2 }),
+          ]),
+          h('div', { class: 'aips-provider-row' }, [
+            h('span', { class: 'aips-label' }, '快捷填入'),
+            ...Object.entries(PROVIDERS).map(([name, preset]) => h('button', {
+              type: 'button', class: ['aips-chip', profile.baseUrl === preset.baseUrl ? 'is-active' : ''],
+              onClick: () => applyPreset(name),
+            }, name)),
+          ]),
+          h('div', { class: 'aips-connection-fields' }, [
+            h('label', { class: 'aips-field' }, ['方案名称', field('name', '方案名称', '自定义方案名称')]),
+            h('label', { class: 'aips-field' }, ['API 地址', field('baseUrl', 'API 地址', 'https://api.example.com/v1')]),
+          ]),
+          h('div', { class: 'aips-field' }, [
+            h('span', null, 'API Key'),
+            h('div', { class: 'aips-key-field' }, [
+              field('apiKey', 'API Key', '密钥仅保存在本机，Ollama 可留空', {
+                type: showApiKey.value ? 'text' : 'password', autocomplete: 'off',
+              }),
+              button('', () => { showApiKey.value = !showApiKey.value; }, {
+                icon: showApiKey.value ? 'hidden' : 'eye', title: showApiKey.value ? '隐藏密钥' : '显示密钥',
+              }),
+            ]),
+          ]),
+          h('div', { class: 'aips-field' }, [
+            h('span', null, '模型 ID'),
+            h('div', { class: 'aips-model-row' }, [
+              field('model', '模型 ID', '输入模型 ID 或获取模型列表'),
+              button(fetchingModels.value ? '获取中…' : '获取模型', fetchModels, { icon: 'refresh' }),
+            ]),
+            remoteModels.value.length ? h('div', { class: 'aips-model-row' }, [
+              remoteModels.value.length > 8 ? h('input', {
+                class: 'aips-input', type: 'search', placeholder: '筛选模型', 'aria-label': '筛选模型',
+                value: modelFilter.value, onInput: (e) => { modelFilter.value = e.target.value; },
+              }) : null,
+              h('select', {
+                class: 'aips-input', 'aria-label': '选择远端模型',
+                value: filteredModels.value.includes(profile.model) ? profile.model : '',
+                onChange: (e) => { profile.model = e.target.value; testResult.value = null; },
+              }, [
+                h('option', { value: '', disabled: true }, `选择模型（${filteredModels.value.length}）`),
+                ...filteredModels.value.map((m) => h('option', { value: m }, m)),
+              ]),
+            ]) : null,
+          ]),
+          h('div', { class: 'aips-connection-test' }, [
+            button(testing.value ? '测试中…' : '测试连接', testConnection),
+            testResult.value ? h('span', {
+              class: testResult.value.ok ? 'aips-text-primary' : 'aips-text-danger', role: 'status',
+            }, testResult.value.text) : null,
+          ]),
+        ]);
+      };
+
+      const renderEngine = () => h('section', { class: 'aips-settings-pane' }, [
+        h('div', { class: 'aips-mode-grid' }, [
+          { id: 'cloud', title: '大模型 AI', desc: '使用云端或本机大模型，参考历史归类。' },
+          { id: 'local', title: '本地分类', desc: '根据曲风、速度和听歌偏好分类，无需密钥。' },
+        ].map((mode) => {
+          const selected = settings.classifierMode === mode.id;
+          return h('button', {
+            type: 'button', class: 'aips-mode-option', 'aria-pressed': selected,
+            onClick: () => { settings.classifierMode = mode.id; showApiKey.value = false; },
+          }, [
+            h('span', { class: 'aips-mode-title' }, [
+              icon(mode.id, 19), mode.title, h('span', { class: 'aips-mode-radio' }),
+            ]),
+            h('span', { class: 'aips-mode-desc' }, mode.desc),
+          ]);
+        })),
+        settings.classifierMode === 'cloud' ? renderConnection()
+          : hint('自动分类不会调用大模型。读取和同步歌单仍需连接酷狗，已保存的模型方案会保留。'),
+      ]);
+
+      const renderIgnored = () => {
+        const q = ignoredQuery.value.trim().toLowerCase();
+        const results = ignoredTracks.value.filter((t) => t.name.toLowerCase().includes(q));
+        return h('section', { class: 'aips-settings-pane' }, [
+          h('div', { class: 'aips-settings-tools' }, [
+            h('span', null, '整理时会跳过这些歌曲'),
+            ignoredTracks.value.length ? h('input', {
+              class: 'aips-input', type: 'search', placeholder: '搜索歌名或歌手', 'aria-label': '搜索歌名或歌手',
+              value: ignoredQuery.value, onInput: (e) => { ignoredQuery.value = e.target.value; },
+            }) : null,
+          ]),
+          results.length ? h('div', { class: 'aips-settings-list' }, results.map((t) => {
+            const { title, artistText } = splitArtistAndTitle(t.name);
+            return h('div', { class: 'aips-ignored-row', key: t.trackKey }, [
+              h('div', { class: 'aips-setting-name', title: t.name }, [
+                h('span', { class: 'aips-group-icon' }, [icon('music')]),
+                h('div', null, [
+                  h('strong', null, title),
+                  h('div', { class: 'aips-muted aips-text-xs' }, [artistText, t.reason].filter(Boolean).join(' · ')),
+                ]),
+              ]),
+              button('恢复分类', () => removeIgnored(t.trackKey)),
+            ]);
+          })) : h('div', { class: 'aips-settings-empty' }, [
+            icon('music', 30), h('strong', null, q ? '没有匹配的歌曲' : '还没有忽略的歌曲'),
+            q ? null : h('span', null, '在整理预览中选择「永久忽略」，歌曲就会出现在这里。'),
+          ]),
+        ]);
       };
 
       return () => {
-        if (loading.value) {
-          return h('div', { class: 'aips-settings-root aips-muted' }, '正在加载插件配置...');
-        }
-
-        const hasRemoteModels = remoteModels.value.length > 0;
-        const modelInRemote = remoteModels.value.includes(editingLlm.model);
-
+        if (loading.value) return h('div', { class: 'aips-muted' }, '正在加载设置…');
+        if (loadError.value) return h('div', { class: 'aips-row-gap' }, [
+          h('span', null, `读取设置失败：${loadError.value}`), button('重试', loadAll),
+        ]);
+        const tabs = [
+          { id: 'groups', title: '歌单分组', render: renderGroups },
+          { id: 'engine', title: '分类引擎', render: renderEngine },
+          { id: 'ignored', title: '忽略清单', render: renderIgnored },
+        ];
         return h('div', { class: 'aips-settings-root' }, [
-          // 顶部吸顶保存条
           h('div', { class: 'aips-settings-topbar' }, [
-            h('div', null, [
-              h('div', { class: 'aips-title' }, 'AI 分类歌单同步设置'),
-              h('div', { class: 'aips-text-xs aips-muted aips-mt-2' }, '配置完成后点击右侧保存即可立即生效'),
-            ]),
-            h(
-              'button',
-              { class: 'aips-btn aips-btn-primary', disabled: saving.value, onClick: handleSaveAll },
-              saving.value ? '保存中...' : '保存全部设置'
-            ),
-          ]),
-
-          // 1. 分类引擎模式
-          h('section', { class: 'aips-card' }, [
-            h('div', { class: 'aips-section-head' }, [
-              h('h3', { class: 'aips-title' }, '分类引擎模式'),
-              h('span', { class: 'aips-text-xs aips-muted' }, '决定扫描新歌时如何调用本地与云端引擎'),
-            ]),
-            h('div', { class: 'aips-mode-grid' }, [
-              ...[
-                { id: 'cloud', badge: '推荐', title: '大模型 AI', desc: '结合你的历史听歌偏好与歌单代表曲目，由云端或本机大模型精准判定分类' },
-                { id: 'local', badge: '离线', title: '纯本地模式', desc: '零外部网络请求，仅使用本地 BPM / 曲风 / 歌手先验 / TF-IDF 引擎分类' },
-              ].map((m) =>
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: ['aips-mode-option', settings.classifierMode === m.id ? 'is-active' : ''],
-                    onClick: () => {
-                      settings.classifierMode = m.id;
-                    },
-                  },
-                  [
-                    h('div', { class: 'aips-inline-row aips-mb-4' }, [
-                      h('span', { class: 'aips-mode-name', style: 'margin: 0;' }, m.title),
-                      h('span', { class: ['aips-badge', settings.classifierMode === m.id ? 'aips-badge-primary' : 'aips-badge-muted'] }, m.badge),
-                    ]),
-                    h('div', { class: 'aips-mode-desc' }, m.desc),
-                  ]
-                )
-              ),
-            ]),
-          ]),
-
-          // 2. 大模型接口配置（整洁分区布局）
-          h('section', { class: 'aips-card' }, [
-            h('div', { class: 'aips-section-head' }, [
-              h('h3', { class: 'aips-title' }, '大模型接口配置'),
-              h('span', { class: 'aips-text-xs aips-muted' }, '支持 OpenAI 兼容协议与本机 Ollama，Key 仅存本地 SQLite'),
-            ]),
-
-            // 2.1 方案切换工具条
-            h('div', { class: 'aips-toolbar-box' }, [
-              h('div', { class: 'aips-toolbar-select' }, [
-                h('span', { class: 'aips-label aips-shrink-0' }, '当前方案'),
-                h(
-                  'select',
-                  {
-                    class: 'aips-input',
-                    value: settings.activeLlmProfileId,
-                    onChange: (e) => handleSelectLlm(e.target.value),
-                  },
-                  llmProfiles.value.map((p) => h('option', { value: p.id }, `${p.name} · ${p.model || '未选模型'}`))
-                ),
-              ]),
-              h('div', { class: 'aips-row-gap aips-shrink-0' }, [
-                h('button', { type: 'button', class: 'aips-btn aips-btn-sm', onClick: handleCreateLlm }, '+ 新增方案'),
-                h('button', { type: 'button', class: 'aips-btn aips-btn-sm aips-btn-danger-ghost', onClick: handleDeleteLlm }, '删除'),
-              ]),
-            ]),
-
-            // 2.2 常用服务商快捷预设
-            h('div', { class: 'aips-preset-bar' }, [
-              h('span', { class: 'aips-text-xs aips-muted' }, '快捷预设：'),
-              ...[
-                { id: 'openai', label: 'OpenAI' },
-                { id: 'deepseek', label: 'DeepSeek' },
-                { id: 'gemini', label: 'Gemini' },
-                { id: 'ollama', label: '本机 Ollama' },
-              ].map((p) =>
-                h('button', { type: 'button', class: 'aips-chip', onClick: () => applyPresetProvider(p.id) }, p.label)
-              ),
-            ]),
-
-            // 2.3 连接信息（精简三项：方案名、Base URL、API Key）
-            h('div', { class: 'aips-form-grid' }, [
-              h('div', { class: 'aips-field' }, [
-                h('label', { class: 'aips-label' }, '方案名称'),
-                h('input', {
-                  class: 'aips-input',
-                  placeholder: '便于区分的备注名称',
-                  value: editingLlm.name,
-                  onInput: (e) => (editingLlm.name = e.target.value),
-                }),
-              ]),
-              h('div', { class: 'aips-field' }, [
-                h('label', { class: 'aips-label' }, 'API Base URL'),
-                h('input', {
-                  class: 'aips-input',
-                  placeholder: 'https://api.openai.com/v1',
-                  value: editingLlm.baseUrl,
-                  onInput: (e) => (editingLlm.baseUrl = e.target.value),
-                }),
-              ]),
-            ]),
-            h('div', { class: 'aips-field aips-mt-12' }, [
-              h('label', { class: 'aips-label' }, 'API Key（仅存本地 SQLite，本机 Ollama 可留空）'),
-              h('div', { class: 'aips-input-group' }, [
-                h('input', {
-                  class: 'aips-input',
-                  type: showApiKey.value ? 'text' : 'password',
-                  placeholder: 'sk-...',
-                  value: editingLlm.apiKey,
-                  onInput: (e) => (editingLlm.apiKey = e.target.value),
-                }),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: 'aips-btn aips-btn-sm aips-shrink-0',
-                    onClick: () => (showApiKey.value = !showApiKey.value),
-                  },
-                  showApiKey.value ? '隐藏' : '显示'
-                ),
-              ]),
-            ]),
-
-            // 2.4 独立整行：远端模型拉取与选择
-            h('div', { class: 'aips-model-box' }, [
-              h('div', { class: 'aips-inline-row' }, [
-                h('div', { class: 'aips-row-gap' }, [
-                  h('label', { class: 'aips-label', style: 'font-weight: 600; color: var(--aips-text);' }, '模型选择 (Model)'),
-                  fetchModelStatus.value
-                    ? h('span', { class: 'aips-text-xs aips-muted' }, fetchModelStatus.value)
-                    : null,
-                ]),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: 'aips-btn aips-btn-sm',
-                    disabled: fetchingModels.value,
-                    onClick: handleFetchModels,
-                  },
-                  fetchingModels.value ? '拉取中...' : '从远端拉取模型'
-                ),
-              ]),
-
-              hasRemoteModels
-                ? h('div', { class: 'aips-model-controls' }, [
-                    remoteModels.value.length > 8
-                      ? h('input', {
-                          class: 'aips-input aips-model-search',
-                          placeholder: '关键词筛选模型...',
-                          value: modelFilter.value,
-                          onInput: (e) => (modelFilter.value = e.target.value),
-                        })
-                      : null,
-                    h(
-                      'select',
-                      {
-                        class: 'aips-input aips-model-select',
-                        value: modelInRemote ? editingLlm.model : '__custom__',
-                        onChange: (e) => {
-                          if (e.target.value !== '__custom__') {
-                            editingLlm.model = e.target.value;
-                          }
-                        },
-                      },
-                      [
-                        !modelInRemote
-                          ? h(
-                              'option',
-                              { value: '__custom__' },
-                              editingLlm.model ? `当前自定义：${editingLlm.model}` : '请选择一个远端模型...'
-                            )
-                          : null,
-                        ...filteredRemoteModels.value.map((m) => h('option', { value: m }, m)),
-                      ]
-                    ),
-                  ])
-                : null,
-
-              h('input', {
-                class: 'aips-input',
-                placeholder: hasRemoteModels
-                  ? '当前模型 ID（已与上方下拉框联动，也可直接微调）'
-                  : '请先点击右上角「从远端拉取模型」，或直接手动输入模型 ID',
-                value: editingLlm.model,
-                onInput: (e) => (editingLlm.model = e.target.value),
+            h('div', { class: 'aips-settings-heading' }, [
+              h('h2', null, [icon('sliders', 21), '歌单整理设置']),
+              hasChanges.value ? h('span', { class: 'aips-pending' }, '未保存') : null,
+              button(saving.value ? '保存中…' : '保存设置', save, {
+                class: 'aips-btn-primary', icon: 'check', disabled: saving.value,
               }),
             ]),
-
-            // 2.5 底部测试栏
-            h('div', { class: 'aips-card-footer' }, [
-              h('div', { class: 'aips-row-gap' }, [
-                h(
-                  'button',
-                  { type: 'button', class: 'aips-btn aips-btn-sm', disabled: testingLlm.value, onClick: handleTestLlm },
-                  testingLlm.value ? '测试中...' : '测试连通性'
-                ),
-                testState.message
-                  ? h(
-                      'span',
-                      {
-                        class: [
-                          'aips-text-xs',
-                          testState.status === 'ok'
-                            ? 'aips-text-primary'
-                            : testState.status === 'err'
-                              ? 'aips-text-danger'
-                              : 'aips-muted',
-                        ],
-                      },
-                      testState.message
-                    )
-                  : null,
-              ]),
-            ]),
+            h('div', { class: 'aips-setting-tabs' }, tabs.map((t) =>
+              h('button', {
+                type: 'button', key: t.id, 'aria-pressed': tab.value === t.id,
+                onClick: () => { tab.value = t.id; showApiKey.value = false; },
+              }, t.title)
+            )),
           ]),
-
-          // 3. 永久忽略清单（仅当存在忽略曲目时展示，平时零干扰）
-          ignoredTracks.value.length > 0
-            ? h('section', { class: 'aips-card' }, [
-                h('div', { class: 'aips-section-head' }, [
-                  h('h3', { class: 'aips-title' }, `永久忽略清单（${ignoredTracks.value.length} 首）`),
-                  h('span', { class: 'aips-text-xs aips-muted' }, '仅保留在『我喜欢』中，整理时自动跳过'),
-                ]),
-                h(
-                  'div',
-                  { class: 'aips-stack', style: 'gap: 6px;' },
-                  ignoredTracks.value.map((item) =>
-                    h('div', { class: 'aips-inline-row aips-subcard', key: item.trackKey }, [
-                      h('span', { class: 'aips-text-sm' }, `${item.name}（${item.reason || '忽略'}）`),
-                      h('button', { type: 'button', class: 'aips-btn aips-btn-xs', onClick: () => handleRemoveIgnored(item.trackKey) }, '移出忽略'),
-                    ])
-                  )
-                ),
-              ])
-            : null,
+          h('fieldset', { class: 'aips-setting-body', disabled: saving.value }, [
+            tabs.find((t) => t.id === tab.value).render(),
+          ]),
         ]);
       };
     },

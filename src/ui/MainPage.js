@@ -1,4 +1,13 @@
 import { DIMENSION_LABELS } from '../constants.js';
+import { createRunDetails } from './RunDetails.js';
+
+const RUN_STATUS = {
+  completed: '已完成',
+  partial: '部分完成',
+  running: '整理中',
+  aborted: '已中止',
+  error: '失败',
+};
 
 function formatTime(ts) {
   if (!ts) return '-';
@@ -16,6 +25,7 @@ function sourceBadgeLabel(source) {
 
 export function createMainPage(ctx, service, { openSettings }) {
   const { defineComponent, ref, computed, onMounted, h } = ctx.vue;
+  const RunDetails = createRunDetails(ctx, service.db);
 
   return defineComponent({
     name: 'AiPlaylistSyncMainPage',
@@ -31,13 +41,24 @@ export function createMainPage(ctx, service, { openSettings }) {
       const previewSubTab = ref('classify'); // 'classify' | 'cleanup'
       const organizeReport = ref(null);
       const historyRuns = ref([]);
+      const expandedRunId = ref(null);
+      const historyRevision = ref(0);
       const reclassifyingKey = ref('');
+
+      const refreshHistory = async () => {
+        try {
+          historyRuns.value = await service.db.getSyncRuns(20);
+          historyRevision.value++;
+        } catch (err) {
+          ctx.toast.danger(`读取整理记录失败：${err?.message || String(err)}`);
+        }
+      };
 
       const loadInitial = async () => {
         try {
           const s = await service.db.getSettings();
           currentMode.value = s.classifierMode || 'cloud';
-          historyRuns.value = await service.db.getSyncRuns(20);
+          await refreshHistory();
           if (service.lastSnapshot) {
             snapshot.value = service.lastSnapshot;
           }
@@ -157,22 +178,21 @@ export function createMainPage(ctx, service, { openSettings }) {
         try {
           const snap = snapshot.value;
           const profileById = new Map(snap.profiles.map((p) => [String(p.listId), p]));
-          const activePredictions = snap.predictions.filter(
-            (p) => !p.skipped && !p.ignorePermanent && p.selectedListIds?.length > 0
-          );
-          const removedDetails = snap.diff.circuitBreaker.tripped
-            ? []
-            : snap.diff.allRemovals
-                .filter((r) => r.selected)
-                .map((r) => ({ name: r.track.name, listName: r.listName, reasonText: r.reasonText }));
-
           const res = await service.runConfirmedSync();
-          const addedDetails = activePredictions.map((item) => {
-            const existingIds = new Set(item.existingPlaylists.map((e) => String(e.listId)));
-            const newlyAdded = item.selectedListIds
-              .filter((id) => !existingIds.has(String(id)))
-              .map((id) => profileById.get(String(id)))
-              .filter(Boolean);
+          // 完成页和整理记录使用相同的执行结果，排除失败项和复核后跳过的曲目。
+          const removedDetails = [];
+          const additions = new Map();
+          for (const change of res.items) {
+            if (change.status !== 'ok') continue;
+            if (change.action === 'remove') {
+              removedDetails.push({ name: change.track.name, listName: change.listName });
+            } else if (change.action === 'add') {
+              if (!additions.has(change.trackKey)) additions.set(change.trackKey, []);
+              additions.get(change.trackKey).push(profileById.get(change.listId));
+            }
+          }
+          const addedDetails = snap.predictions.filter((item) => additions.has(item.trackKey)).map((item) => {
+            const newlyAdded = additions.get(item.trackKey).filter(Boolean);
             return {
               trackKey: item.trackKey,
               title: item.feature.title || item.track.name,
@@ -197,13 +217,14 @@ export function createMainPage(ctx, service, { openSettings }) {
             warnings: snap.warnings || [],
             finishedAt: Date.now(),
           };
-          historyRuns.value = await service.db.getSyncRuns(20);
-          ctx.toast.success(`同步完成：清理 ${res.actualRemove} 条，新增 ${res.actualAdd} 条`);
+          if (res.failedAdds.length) ctx.toast.warning(`有 ${res.failedAdds.length} 条新增失败，请查看整理记录`);
+          else ctx.toast.success(`同步完成：清理 ${res.actualRemove} 条，新增 ${res.actualAdd} 条`);
         } catch (err) {
           ctx.toast.danger(`同步失败：${err?.message || String(err)}`);
         } finally {
           busy.value = false;
           statusText.value = '';
+          await refreshHistory();
         }
       };
 
@@ -216,7 +237,7 @@ export function createMainPage(ctx, service, { openSettings }) {
           if (organizeReport.value?.runId === runId) {
             organizeReport.value = null;
           }
-          historyRuns.value = await service.db.getSyncRuns(20);
+          await refreshHistory();
         } catch (err) {
           ctx.toast.danger(`撤销失败：${err?.message || String(err)}`);
         } finally {
@@ -287,7 +308,7 @@ export function createMainPage(ctx, service, { openSettings }) {
         return h('section', { class: 'aips-card' }, [
           h('div', { class: 'aips-card-header' }, [
             h('div', null, [
-              h('h3', { class: 'aips-title' }, '✅ 整理完成'),
+              h('h3', { class: 'aips-title' }, rep.failedCount ? `部分完成 · ${rep.failedCount} 条新增失败` : '✅ 整理完成'),
               h(
                 'div',
                 { class: 'aips-text-xs aips-muted aips-mt-2' },
@@ -534,8 +555,44 @@ export function createMainPage(ctx, service, { openSettings }) {
       };
 
       // ---------- 整理记录与一键撤销视图 ----------
+      const renderHistoryRun = (run) => {
+        const expanded = expandedRunId.value === run.runId;
+        const badge = run.status === 'completed' ? 'new' : run.status === 'error' ? 'danger' : 'warn';
+        return h('tbody', { key: run.runId }, [
+          h('tr', { class: expanded ? 'aips-history-selected' : '' }, [
+            h('td', { class: 'aips-text-xs' }, formatTime(run.startedAt)),
+            h('td', null, h('span', { class: ['aips-badge', `aips-badge-${badge}`] }, RUN_STATUS[run.status] || run.status)),
+            h('td', null, String(run.likedCountAfter || run.likedCountBefore)),
+            h('td', null, `移出 ${run.actualRemove} / 新增 ${run.actualAdd}`),
+            h('td', null, [
+              h('div', { class: 'aips-row-gap' }, [
+                h('button', {
+                  type: 'button',
+                  class: 'aips-btn aips-btn-xs aips-history-toggle',
+                  'aria-expanded': expanded,
+                  onClick: () => { expandedRunId.value = expanded ? null : run.runId; },
+                }, expanded ? '收起改动' : '查看改动'),
+                h('button', {
+                  type: 'button',
+                  class: 'aips-btn aips-btn-xs',
+                  disabled: busy.value || (run.actualAdd === 0 && run.actualRemove === 0),
+                  onClick: () => handleRollback(run.runId),
+                }, '撤销此批次'),
+              ]),
+            ]),
+          ]),
+          expanded
+            ? h('tr', null, [
+                h('td', { colspan: 5, class: 'aips-history-detail' }, [
+                  h(RunDetails, { key: historyRevision.value, run }),
+                ]),
+              ])
+            : null,
+        ]);
+      };
+
       const renderHistoryView = () =>
-        h('div', { class: 'aips-home-wrap' }, [
+        h('div', { class: 'aips-home-wrap aips-history-wrap' }, [
           h('section', { class: 'aips-card' }, [
             h('div', { class: 'aips-card-header' }, [
               h('h3', { class: 'aips-title' }, '历史整理记录'),
@@ -543,48 +600,24 @@ export function createMainPage(ctx, service, { openSettings }) {
                 'button',
                 {
                   class: 'aips-btn aips-btn-sm',
-                  onClick: async () => (historyRuns.value = await service.db.getSyncRuns(20)),
+                  onClick: refreshHistory,
                 },
                 '刷新'
               ),
             ]),
             historyRuns.value.length === 0
               ? h('p', { class: 'aips-muted aips-text-sm' }, '尚无整理记录。')
-              : h('table', { class: 'aips-table' }, [
+              : h('table', { class: 'aips-table aips-history-table' }, [
                   h('thead', null, [
                     h('tr', null, [
                       h('th', null, '时间'),
                       h('th', null, '状态'),
                       h('th', null, '红心数'),
-                      h('th', null, '清理 / 新增'),
+                      h('th', null, '歌单变动'),
                       h('th', null, '操作'),
                     ]),
                   ]),
-                  h(
-                    'tbody',
-                    null,
-                    historyRuns.value.map((r) =>
-                      h('tr', { key: r.runId }, [
-                        h('td', { class: 'aips-text-xs' }, formatTime(r.startedAt)),
-                        h('td', null, h('span', { class: ['aips-badge', r.status === 'completed' ? 'aips-badge-new' : 'aips-badge-warn'] }, r.status)),
-                        h('td', null, String(r.likedCountAfter || r.likedCountBefore)),
-                        h('td', null, `清理 ${r.actualRemove} / 新增 ${r.actualAdd}`),
-                        h(
-                          'td',
-                          null,
-                          h(
-                            'button',
-                            {
-                              class: 'aips-btn aips-btn-xs',
-                              disabled: busy.value || (r.actualAdd === 0 && r.actualRemove === 0),
-                              onClick: () => handleRollback(r.runId),
-                            },
-                            '撤销此批次'
-                          )
-                        ),
-                      ])
-                    )
-                  ),
+                  ...historyRuns.value.map(renderHistoryRun),
                 ]),
           ]),
         ]);
