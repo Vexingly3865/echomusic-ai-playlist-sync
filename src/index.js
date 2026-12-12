@@ -38,7 +38,7 @@ export async function activate(ctx) {
   ctx.ui.settings.define({
     id: 'settings',
     title: 'AI 分类歌单同步设置',
-    description: '管理歌单分组、大模型方案、忽略清单和 WebDAV 云同步',
+    description: '管理歌单分组、分类引擎、自动整理和 WebDAV 云同步',
     component: SettingsPanel,
   });
 

@@ -92,7 +92,12 @@ export async function executeSyncPlan({
   profiles,
   settings,
   onNavigateDetail,
+  externalSignal,
 }) {
+  if (externalSignal?.aborted) throw new DOMException('已停止', 'AbortError');
+  if (plan.automatic && (plan.removals?.length || plan.ignoreEntries?.length || plan.feedbackEntries?.length)) {
+    throw new Error('自动整理仅允许新增');
+  }
   const runId = makeRunId();
   const profileById = new Map((profiles || []).map((p) => [String(p.listId), p]));
 
@@ -132,7 +137,7 @@ export async function executeSyncPlan({
 
   const taskHandle = ctx.tasks.register({
     id: `ai-sync:${runId}`,
-    title: 'AI 分类歌单后台同步',
+    title: plan.automatic ? 'AI 歌单自动新增' : 'AI 分类歌单后台同步',
     subtitle: `计划清理 ${plannedRemoveCount} 条 · 新增 ${plannedAddCount} 条`,
     status: 'running',
     progress: 0,
@@ -151,9 +156,9 @@ export async function executeSyncPlan({
     ],
   });
 
-  const signal = taskHandle.signal;
+  const signal = externalSignal ? AbortSignal.any([externalSignal, taskHandle.signal]) : taskHandle.signal;
   const runItemsLog = [];
-  const context = { userId: plan.userId, retryOf: plan.retryOf, audit: plan.audit };
+  const context = { userId: plan.userId, retryOf: plan.retryOf, audit: plan.audit, automatic: plan.automatic };
   const retryIds = new Map((plan.retryItems || []).map((row) => [
     [row.action, row.listId, row.trackKey].join(':'), row.id,
   ]));
@@ -205,11 +210,15 @@ export async function executeSyncPlan({
     const { liked, aiPlaylists } = kugouClient.classifyOwnedPlaylists(catalog, userId, settings.prefix);
     const owned = new Set(aiPlaylists.map((p) => p.listId));
     if (involvedListIds.some((id) => !owned.has(id))) throw new Error('目标歌单已变化，请重新扫描');
+    if (plan.automatic && plan.additions.some((target) =>
+        !aiPlaylists.some((list) => list.listId === target.listId && list.name === target.listName))) {
+      throw new Error('目标歌单已更改，自动新增已停止');
+    }
     const freshLiked = await kugouClient.readPlaylistTracks(liked.listId, liked.name, signal);
     likedCountBefore = freshLiked.tracks.length;
     const likedKeySet = buildMatchKeySet(freshLiked.tracks);
 
-    if (plannedRemoveCount > 0) {
+    if (plannedRemoveCount > 0 || plan.automatic) {
       const lastCount = await db.getLastLikedCount();
       const cb = checkCircuitBreaker(likedCountBefore, lastCount, settings.circuitBreakerDropRatio ?? 0.2);
       if (cb.tripped) {
@@ -321,6 +330,9 @@ export async function executeSyncPlan({
       if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
       updateTaskItem(listId, { status: 'running', detail: `正在新增 ${group.tracks.length} 首...` });
 
+      if (plan.automatic && String(await kugouClient.getCurrentUserId(signal)) !== String(plan.userId)) {
+        throw new Error('账号已切换，自动新增已停止');
+      }
       const { succeeded, failed } = await safeAddTracksToPlaylist({
         kugouClient,
         listId,

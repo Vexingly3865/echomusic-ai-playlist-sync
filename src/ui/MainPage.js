@@ -40,6 +40,10 @@ export function createMainPage(ctx, service, { openSettings }) {
       // 主视图默认极简「一键整理」，历史记录独立轻量切换
       const viewMode = ref('home'); // 'home' | 'history'
 
+      const auto = service.automation;
+      const autoStatus = computed(() => auto?.state.value);
+      const frontOpen = (value) => { if (auto) auto.frontOpen = value; };
+      ctx.vue.onUnmounted?.(() => { frontOpen(false); });
       const busy = ref(false);
       const scanning = ref(false);
       const stopping = ref(false);
@@ -191,10 +195,11 @@ export function createMainPage(ctx, service, { openSettings }) {
       onMounted(loadInitial);
 
       // ---------- 核心：一键整理（扫描差异 → 展示预览 → 确认后后台执行） ----------
-      const handleScanPreview = async (full = false, restore = false) => {
+      const handleScanPreview = async (full = false, restore = false, automatic = false) => {
         if (busy.value) return;
         busy.value = true;
         health.reset();
+        frontOpen(false);
         batchTarget.value = '';
         discardPending.value = false;
         draftStatus.value = '';
@@ -212,7 +217,7 @@ export function createMainPage(ctx, service, { openSettings }) {
         try {
           const s = await service.db.getSettings();
           currentMode.value = s.classifierMode || 'cloud';
-          const res = await service.scanAndPreview((msg) => {
+          const res = automatic ? await auto.openPreview() : await service.scanAndPreview((msg) => {
             if (!stopping.value) statusText.value = msg;
           }, scanController.signal, { full, restore });
           snapshot.value = res;
@@ -231,6 +236,7 @@ export function createMainPage(ctx, service, { openSettings }) {
             ctx.toast.success('歌单已是最新状态，无需整理');
           } else {
             previewOpen.value = true;
+            frontOpen(true);
             previewSubTab.value = res.predictions.length > 0 ? 'classify' : 'cleanup';
           }
         } catch (err) {
@@ -346,6 +352,7 @@ export function createMainPage(ctx, service, { openSettings }) {
         const ignored = songs.filter((s) => s.ignored).length;
         const failed = res.failedAdds.length;
         previewOpen.value = false;
+        frontOpen(false);
         organizeReport.value = {
           runId: res.runId,
           status: failed ? 'partial' : 'completed',
@@ -416,6 +423,8 @@ export function createMainPage(ctx, service, { openSettings }) {
           // 部分完成也会改变可撤销的范围，丢弃旧预览并从数据库刷新状态。
           if (organizeReport.value?.runId === runId) organizeReport.value = null;
           health.reset();
+          frontOpen(false);
+          auto?.clear();
           snapshot.value = null;
           previewOpen.value = false;
           await refreshHistory();
@@ -440,6 +449,21 @@ export function createMainPage(ctx, service, { openSettings }) {
         ].filter(Boolean).join(' · ');
 
         return h('div', { class: 'aips-home-wrap' }, [
+          autoStatus.value ? h('div', { class: 'aips-auto-status', role: 'status' }, [
+            h('span', null, autoStatus.value.message),
+            autoStatus.value.pending ? h('button', {
+              class: 'aips-btn aips-btn-sm aips-btn-primary', disabled: busy.value,
+              onClick: () => handleScanPreview(false, false, true),
+            }, '查看自动预览') : null,
+            autoStatus.value.written ? h('button', {
+              class: 'aips-btn aips-btn-sm', disabled: busy.value,
+              onClick: () => { viewMode.value = 'history'; searchHistory(); },
+            }, '查看记录') : null,
+            h('button', {
+              class: 'aips-btn aips-btn-sm', disabled: busy.value,
+              onClick: () => autoStatus.value.busy ? auto.controller?.abort() : auto.clear(),
+            }, autoStatus.value.busy ? '停止自动检查' : '关闭'),
+          ]) : null,
           // 核心一键操作卡片
           h('section', { class: ['aips-hero-card', hasPreview || rep ? 'is-compact' : ''] }, [
             h('div', { class: 'aips-hero-title' }, '一键整理『我喜欢』分类歌单'),
@@ -452,8 +476,8 @@ export function createMainPage(ctx, service, { openSettings }) {
               h(
                 'button',
                 {
-                  class: 'aips-btn aips-btn-primary aips-btn-hero',
-                  disabled: stopping.value || (busy.value && !scanning.value),
+                  type: 'button', class: 'aips-btn aips-btn-primary aips-btn-hero',
+                  disabled: !!autoStatus.value?.busy || stopping.value || (busy.value && !scanning.value),
                   onClick: () => {
                     if (!scanning.value) return handleScanPreview(false);
                     stopping.value = true;
@@ -464,12 +488,12 @@ export function createMainPage(ctx, service, { openSettings }) {
                 stopping.value ? '正在停止…' : scanning.value ? '停止扫描' : canResume.value ? '继续扫描' : '一键整理歌单'
               ),
               h('button', {
-                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value,
+                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value || !!autoStatus.value?.busy,
                 title: '重新读取全部歌单，为待分类曲目重新生成推荐',
                 onClick: () => handleScanPreview(true),
               }, '完整扫描'),
               draftAvailable.value && !previewOpen.value ? h('button', {
-                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value,
+                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value || !!autoStatus.value?.busy,
                 title: '重新核对歌单后恢复最近 24 小时内的手动调整，可能重新请求模型',
                 onClick: () => handleScanPreview(false, true),
               }, '恢复草稿') : null,
@@ -478,7 +502,7 @@ export function createMainPage(ctx, service, { openSettings }) {
                 onBlur: () => { discardPending.value = false; },
               }, discardPending.value ? '确认丢弃' : '丢弃草稿') : null,
               h('button', {
-                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value && !health.checking.value,
+                class: 'aips-btn aips-btn-hero-sub', disabled: !!autoStatus.value?.busy || (busy.value && !health.checking.value),
                 onClick: health.checking.value ? health.stop : health.start,
               }, health.checking.value ? '停止检查' : '歌单体检'),
             ]),
@@ -687,7 +711,7 @@ export function createMainPage(ctx, service, { openSettings }) {
               ]),
               h('div', { class: 'aips-row-gap' }, [
                 draftStatus.value ? h('span', { class: 'aips-muted aips-text-xs' }, draftStatus.value) : null,
-                h('button', { class: 'aips-btn aips-btn-sm', disabled: busy.value, onClick: () => (previewOpen.value = false) }, '关闭预览'),
+                h('button', { class: 'aips-btn aips-btn-sm', disabled: busy.value, onClick: () => { previewOpen.value = false; frontOpen(false); } }, '关闭预览'),
                 h(
                   'button',
                   {
@@ -871,6 +895,7 @@ export function createMainPage(ctx, service, { openSettings }) {
             ]),
             h('td', null, String(run.likedCountAfter || run.likedCountBefore)),
             h('td', null, [
+              run.summary?.automatic ? h('span', { class: 'aips-muted aips-text-xs' }, '自动新增 · ') : null,
               run.summary?.audit ? h('span', { class: 'aips-muted aips-text-xs' }, 'AI 复查 · ') : null,
               run.summary?.retryOf ? h('span', { class: 'aips-muted aips-text-xs' }, '重试 · ') : null,
               `移出 ${run.actualRemove} / 新增 ${run.actualAdd}`,
@@ -972,6 +997,7 @@ export function createMainPage(ctx, service, { openSettings }) {
                   class: 'aips-btn aips-btn-sm',
                   onClick: () => {
                     viewMode.value = viewMode.value === 'home' ? 'history' : 'home';
+                    if (viewMode.value === 'history' && autoStatus.value?.written) searchHistory();
                     if (viewMode.value === 'home') {
                       historyQuery.value = '';
                       onlyFailed.value = false;

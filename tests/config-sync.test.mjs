@@ -71,6 +71,9 @@ test('两个设备同步完整模型和分组，云端与本机连接存储隔�
     apiKey: randomUUID(), temperature: 0.4, maxTokens: 2048, extraSystemPrompt: '分类补充提示',
   };
   await a.db.saveLlmProfile(custom);
+  const automation = { owner: randomUUID(), mode: 'add', enabled: true };
+  await a.db.saveSettings({ automation });
+  await a.db.setKv('preview:v1:' + automation.owner, { at: Date.now(), edits: [] });
   const groups = { 2: 'scene', 4: 'exclusive', 8: 'era' };
   await a.db.saveSettings({ activeLlmProfileId: custom.id, playlistGroups: groups, classifierMode: 'local', other: randomUUID() });
   await a.db.addIgnoredTrack({ trackKey: 'A', name: '仅留本机的歌曲' });
@@ -103,6 +106,8 @@ test('两个设备同步完整模型和分组，云端与本机连接存储隔�
   const file = await decryptConfig(net.text, phrase, 'settings');
   assert.deepEqual(Object.keys(file.config).sort(), ['models', 'playlistGroups']);
   assert.deepEqual(file.config.playlistGroups, groups);
+  assert.ok(!JSON.stringify(file).includes(automation.owner));
+  assert.equal(file.config.models.automation, undefined);
   for (const value of [...Object.values(conn), phrase, '仅留本机的歌曲', saved, (await a.db.getSettings()).other]) {
     assert.ok(!JSON.stringify(file).includes(value));
   }

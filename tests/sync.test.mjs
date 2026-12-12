@@ -5,6 +5,7 @@ import { AiPlaylistSyncService } from '../src/service.js';
 import { buildClassificationMessages } from '../src/classifier/promptBuilder.js';
 import { normalizeRemoteTrack } from '../src/kugou/client.js';
 import { applyManualSelection, editTargets, previewRemovals } from '../src/sync/preview.js';
+import { automationOptions, nextDailyDelay } from '../src/sync/automation.js';
 import { executeSyncPlan } from '../src/sync/runner.js';
 
 // 使用真实内存 SQLite，所有歌单、模型和宿主操作都在测试进程中模拟。
@@ -1284,4 +1285,165 @@ test('本机按自然日和月累计模型请求，未返回用量与零 Token �
   const stats = await db.getUsage(today);
   assert.deepEqual(stats.today, { calls: 3, reported: 2, tokens: 3 });
   assert.deepEqual(stats.month, { calls: 4, reported: 3, tokens: 6 });
+});
+
+async function automationFixture(t, mode = 'add') {
+  const f = await auditFixture(t);
+  const { service, lists, ctx } = f;
+  lists[3].ids.push(3);
+  lists[4].ids = [];
+  const notices = [];
+  ctx.toast = { info: (s) => notices.push(s), warning: (s) => notices.push(s) };
+  const cfg = automationOptions({ enabled: true, owner: String(await service.kugou.getCurrentUserId()), mode });
+  await service.db.saveSettings({ automation: cfg, classifierMode: 'cloud' });
+  service.llmClient.classifyBatch = async (_, rows) => successfulBatch(rows);
+  service.automation.configure(cfg);
+  t.after(() => service.automation.stop());
+  return { ...f, cfg, notices, auto: service.automation };
+}
+
+test('自动整理默认关闭，试运行和仅预览模式只生成预览，需确认才写入', async (t) => {
+  assert.equal(automationOptions().enabled, false);
+  const { service, notices, writes, auto, cfg } = await automationFixture(t, 'preview');
+  await auto.run('启动检查');
+  assert.ok(auto.state.value.pending);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(notices, []);
+  assert.equal(service.lastSnapshot, null);
+  const notify = { ...cfg, mode: 'notify' };
+  await service.db.saveSettings({ automation: notify });
+  auto.configure(notify);
+  await auto.run('定时检查');
+  assert.equal(notices.length, 1);
+  const enabled = { ...cfg, mode: 'add' };
+  await service.db.saveSettings({ automation: enabled });
+  auto.configure(enabled);
+  await auto.run('试运行', true);
+  assert.equal(notices.length, 2);
+  assert.deepEqual(writes, []);
+  const snap = await auto.openPreview();
+  assert.equal(snap.predictions.length, 1);
+  assert.equal(service.lastSnapshot, snap);
+  assert.equal(auto.pending, null);
+  await service.runConfirmedSync();
+  assert.deepEqual(writes, [['add', '2', 4], ['add', '3', 4]]);
+});
+
+test('自动新增仅写入全新且已通过校验的歌曲，历史可撤销，不重复添加', async (t) => {
+  const { service, auto, writes, lists } = await automationFixture(t);
+  await auto.run('新增红心');
+  assert.equal(auto.state.value.written, true);
+  assert.deepEqual(writes, [['add', '2', 4], ['add', '3', 4]]);
+  const [run] = await service.db.getSyncRuns();
+  assert.ok(run.summary.automatic);
+  await auto.run('定时检查');
+  assert.equal(writes.length, 2);
+  await service.rollbackRun(run.runId);
+  assert.deepEqual(lists[2].ids, [1, 2, 3]);
+  assert.deepEqual(lists[3].ids, [1, 2, 3]);
+});
+
+test('有清理、待确认、漏答或已有部分归属时只给预览，自动计划不能夹带删除', async (t) => {
+  const { auto, service, writes, lists, ctx } = await automationFixture(t);
+  lists[2].ids.push(9);
+  await auto.run('启动检查');
+  assert.ok(auto.pending.diff.nonHeartRemovals.length);
+  lists[2].ids.pop();
+  lists[3].ids.pop();
+  await auto.run('新增红心');
+  assert.ok(auto.pending.predictions.some((p) => !p.isCompletelyNew));
+  lists[3].ids.push(3);
+  await service.db.setKv('scan:v1:7:answers', []);
+  service.llmClient.classifyBatch = async (_, rows) => ({
+    results: successfulBatch(rows).results.map((r) => ({ ...r, needsReview: true })),
+  });
+  await auto.run('定时检查');
+  assert.ok(auto.pending.predictions[0].needsReview);
+  await service.db.setKv('scan:v1:7:answers', []);
+  service.llmClient.classifyBatch = async () => ({ results: [] });
+  await auto.run('新增红心');
+  assert.equal(auto.pending.warnings.length, 0);
+  assert.deepEqual(writes, []);
+  await assert.rejects(executeSyncPlan({
+    ctx, plan: { automatic: true, removals: [{ selected: true }] },
+  }), /仅允许新增/);
+});
+
+test('自动整理尊重已打开的预览和本机草稿，换号后禁止读取预览及写入', async (t) => {
+  const { ctx, auto, service, writes, cfg } = await automationFixture(t, 'notify');
+  auto.frontOpen = true;
+  await auto.run('启动检查');
+  assert.equal(auto.state.value, null);
+  auto.frontOpen = false;
+  await service.db.setKv('preview:v1:' + cfg.owner, { at: Date.now() });
+  await auto.run('启动检查');
+  assert.match(auto.state.value.message, /草稿/);
+  await service.discardCurrentDraft();
+  await auto.run('新增红心');
+  assert.ok(auto.pending);
+  ctx.kugou.user.getUserDetail = () => ({ userid: 8 });
+  await assert.rejects(auto.openPreview(), /账号已切换/);
+  await auto.run('定时检查');
+  assert.match(auto.state.value.message, /账号/);
+  assert.deepEqual(writes, []);
+});
+
+test('关闭自动整理会取消进行中的分类，之后不再写入或提醒', async (t) => {
+  const { service, auto, writes, notices } = await automationFixture(t);
+  let resolveStarted;
+  const started = new Promise((resolve) => { resolveStarted = resolve; });
+  service.llmClient.classifyBatch = async (_, rows, _profiles, signal) => {
+    resolveStarted();
+    await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+    return successfulBatch(rows);
+  };
+  const pending = auto.run('启动检查');
+  await started;
+  auto.configure({ enabled: false });
+  await pending;
+  assert.equal(auto.state.value, null);
+  assert.equal(auto.running, null);
+  assert.equal(service.syncBusy, false);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(notices, []);
+});
+
+test('启动、每天定时和新增红心可独立触发，连续红心合并，停用后清理监听和定时器', async (t) => {
+  const { auto, cfg, ctx } = await automationFixture(t);
+  const now = new Date(2020, 6, 10, 19, 59, 30);
+  assert.equal(nextDailyDelay('20:00', now), 30000);
+  assert.equal(nextDailyDelay('19:59', now), 86400000 - 30000);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: now.getTime() });
+  const calls = [];
+  auto.run = (reason) => calls.push(reason);
+  ctx.stores = { playlist: { favoritesLoaded: false, favorites: [] } };
+  let notify;
+  ctx.vue = { watch: (get, onChange) => {
+    notify = () => onChange(get());
+    return () => { notify = null; };
+  } };
+  auto.configure({ ...cfg, daily: true, time: '20:00' }, true);
+  const playlist = ctx.stores.playlist;
+  playlist.favoritesLoaded = true;
+  playlist.favorites = [{ mixSongId: 1 }];
+  notify();
+  t.mock.timers.tick(12000);
+  assert.deepEqual(calls, ['启动检查']);
+  playlist.favorites.push({ mixSongId: 2 });
+  notify();
+  t.mock.timers.tick(3000);
+  playlist.favorites.push({ mixSongId: 3 });
+  notify();
+  t.mock.timers.tick(6000);
+  assert.equal(calls.length, 1);
+  t.mock.timers.tick(2000);
+  assert.deepEqual(calls, ['启动检查', '新增红心']);
+  playlist.favorites.pop();
+  notify();
+  t.mock.timers.tick(7100);
+  assert.deepEqual(calls, ['启动检查', '新增红心', '定时检查']);
+  auto.stop();
+  assert.equal(notify, null);
+  t.mock.timers.tick(86400000);
+  assert.equal(calls.length, 3);
 });

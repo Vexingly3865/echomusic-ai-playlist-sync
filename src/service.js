@@ -13,6 +13,7 @@ import { prepareMoves, previewRemovals } from './sync/preview.js';
 import { executeSyncPlan, rollbackSyncRun } from './sync/runner.js';
 import { auditSuggestions, buildAuditPlan, inspectLibrary } from './sync/health.js';
 import { buildRetryPlan } from './sync/retry.js';
+import { AutomaticOrganizer } from './sync/automation.js';
 import { ConfigSync } from './sync/config.js';
 
 export class AiPlaylistSyncService {
@@ -20,6 +21,7 @@ export class AiPlaylistSyncService {
     this.ctx = ctx;
     this.db = new PluginDatabase(ctx);
     this.drafts = new PreviewDrafts(this.db);
+    this.automation = new AutomaticOrganizer(this);
     this.configSync = new ConfigSync(ctx, this.db);
     this.kugou = new KugouClient(ctx);
     this.llmClient = new LlmClient(ctx, (usage) => this.db.recordUsage(usage));
@@ -33,11 +35,14 @@ export class AiPlaylistSyncService {
     await this.db.pruneExpiredCaches().catch(() => {});
     const settings = await this.db.getSettings();
     this.kugou.updateSettings(settings);
+    this.automation.configure(settings.automation, true);
     const sync = await this.configSync.status().catch(() => ({}));
     if (sync.auto) this.ctx.toast.info('云同步待解锁，请在设置中输入同步口令以检查更新');
   }
 
   async dispose() {
+    this.automation.stop();
+    await this.automation.running;
     this.configSync.lock();
     await this.drafts.writes;
     await this.db.close();
@@ -129,7 +134,8 @@ export class AiPlaylistSyncService {
   }
 
   // 分类前批量补齐说明，单曲重判与常规分类共用。生成失败不影响歌曲分类。
-  async completeDescriptions(settings, profiles, llmProfile, report, signal) {
+  async completeDescriptions(settings, profiles, llmProfile, report, signal, quiet = false) {
+    const toast = quiet ? null : this.ctx.toast;
     if (!llmProfile?.baseUrl || !llmProfile.model) return;
     const missing = profiles.filter((p) => p.enabled !== false && !p.description?.trim());
     if (!missing.length) return;
@@ -157,17 +163,17 @@ export class AiPlaylistSyncService {
       count = result.count;
       for (const p of profiles) p.description = result.rules[p.listId]?.description || '';
     } catch {
-      this.ctx.toast?.warning?.('分组说明未能保存，将按原有设置继续分类');
+      toast?.warning?.('分组说明未能保存，将按原有设置继续分类');
       return;
     }
     const remaining = missing.filter((p) => !p.description).length;
-    if (remaining) this.ctx.toast?.warning?.(`还有 ${remaining} 张歌单缺少说明，下次 AI 分类时会重新尝试`);
-    else if (count) this.ctx.toast?.success?.(`已补齐 ${count} 张歌单的分组说明，可在设置中微调`);
+    if (remaining) toast?.warning?.(`还有 ${remaining} 张歌单缺少说明，下次 AI 分类时会重新尝试`);
+    else if (count) toast?.success?.(`已补齐 ${count} 张歌单的分组说明，可在设置中微调`);
     if (count) {
       try {
         await this.configSync.afterSave('playlistRules');
       } catch {
-        this.ctx.toast?.warning?.('分组说明已保存在本机，请到云同步中核对上传状态');
+        toast?.warning?.('分组说明已保存在本机，请到云同步中核对上传状态');
       }
     }
   }
@@ -181,13 +187,16 @@ export class AiPlaylistSyncService {
    * 5. 按所选模式（cloud / local）运行分类推荐
    */
   async scanAndPreview(onStatus = null, signal = null, { full = false, restore = false } = {}) {
-    return this.withSyncLock(() => this.buildPreview(onStatus, signal, full, restore));
+    return this.withSyncLock(async () => {
+      this.automation.clear();
+      return this.buildPreview(onStatus, signal, full, restore);
+    });
   }
 
-  async buildPreview(onStatus, signal, full, restore) {
+  async buildPreview(onStatus, signal, full, restore, backgroundOwner = null) {
     const meter = usageMeter();
-    this.lastScanUsage = meter;
-    const settings = await this.db.getSettings();
+    if (!backgroundOwner) this.lastScanUsage = meter;
+    const settings = await this.db.getSettings(true);
     this.kugou.updateSettings(settings);
 
     const report = (msg) => {
@@ -195,7 +204,7 @@ export class AiPlaylistSyncService {
     };
 
     const { userId, liked, otherOwned, likedData, aiLoaded, profiles, ignoredTracks, diff, cache } =
-      await this.readLibrary(settings, { full: full || restore, signal, report });
+      await this.readLibrary(settings, { full: full || restore, signal, report, expectedUser: backgroundOwner });
     const draft = restore ? await this.drafts.read(userId) : null;
     if (restore && !draft) throw new Error('当前账号没有可恢复的草稿');
     cache.full = full;
@@ -203,8 +212,16 @@ export class AiPlaylistSyncService {
     const aiMode = settings.classifierMode !== 'local';
     const llmProfile = aiMode ? { ...await this.getActiveLlmProfile(settings), meter } : null;
     if (full) await cache.saveAnswers();
-    if (aiMode && (diff.toClassify.length || full || llmProfile.apiKey || llmProfile.baseUrl !== DEFAULT_LLM_PROFILE.baseUrl)) {
-      await this.completeDescriptions(settings, profiles, llmProfile, report, signal);
+    if (backgroundOwner) {
+      if (String(await this.kugou.getCurrentUserId(signal)) !== backgroundOwner) throw new Error('账号已切换');
+      if (aiMode && diff.toClassify.length && (!llmProfile.model || !llmProfile.baseUrl ||
+          (llmProfile.baseUrl === DEFAULT_LLM_PROFILE.baseUrl && !llmProfile.apiKey))) {
+        throw new Error('请先配置模型或使用纯本地模式');
+      }
+    }
+    if (aiMode && (diff.toClassify.length || (!backgroundOwner &&
+        (full || llmProfile.apiKey || llmProfile.baseUrl !== DEFAULT_LLM_PROFILE.baseUrl)))) {
+      await this.completeDescriptions(settings, profiles, llmProfile, report, signal, !!backgroundOwner);
     }
 
     let classifyResult = { predictions: [], warnings: [], llmUsedCount: 0, effectiveMode: settings.classifierMode };
@@ -338,7 +355,7 @@ export class AiPlaylistSyncService {
     };
 
     if (draft) snap.restored = this.drafts.restore(snap, draft);
-    this.lastSnapshot = snap;
+    if (!backgroundOwner) this.lastSnapshot = snap;
     return snap;
   }
 
@@ -535,8 +552,7 @@ export class AiPlaylistSyncService {
     });
   }
 
-  checkPreviewGroups(settings) {
-    const snap = this.lastSnapshot;
+  checkPreviewGroups(settings, snap = this.lastSnapshot) {
     if (snap.ruleVersion && snap.ruleVersion !== JSON.stringify(settings.playlistRules || {})) {
       throw new Error('分组说明已更改，请重新扫描并核对预览');
     }

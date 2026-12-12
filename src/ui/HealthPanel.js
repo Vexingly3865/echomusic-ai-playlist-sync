@@ -18,6 +18,7 @@ export function createHealthPanel(ctx, service, { busy, statusText, resetHome, f
   let controller;
   const selected = computed(() => (result.value?.changes || []).filter((row) => picks.value.has(row.key)));
   const reset = () => {
+    if (report.value && service.automation) service.automation.frontOpen = false;
     report.value = null;
     result.value = null;
     confirming.value = false;
@@ -46,7 +47,10 @@ export function createHealthPanel(ctx, service, { busy, statusText, resetHome, f
   const start = () => run(async (signal) => {
     resetHome();
     reset();
+    service.automation?.clear();
+    if (service.automation) service.automation.frontOpen = false;
     report.value = await service.checkHealth((msg) => { statusText.value = msg; }, signal);
+    if (service.automation) service.automation.frontOpen = true;
     issue.value = ISSUES.find(([id]) => report.value.issues[id].length)?.[0] || 'missing';
   });
   const audit = () => run(async (signal) => {

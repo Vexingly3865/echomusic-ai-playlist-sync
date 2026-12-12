@@ -1008,6 +1008,26 @@
   .aips-settings-heading { flex-wrap: wrap; }
 }
 
+@container (max-width: 285px) {
+  .aips-setting-tabs { gap: 2px; }
+  .aips-setting-tabs button { font-size: 11px; }
+}
+.aips-automation .aips-input[type="time"] { width: 128px; max-width: 100%; }
+.aips-auto-check, .aips-auto-mode { display: flex; align-items: center; gap: 9px; cursor: pointer; }
+.aips-auto-mode { border: 1px solid var(--aips-border); padding: 10px 12px; border-radius: 10px; }
+.aips-auto-mode.is-selected { border-color: var(--aips-accent); background: var(--aips-subtle-bg); }
+.aips-auto-options, .aips-auto-mode > span { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.aips-auto-options { gap: 10px; }
+.aips-auto-mode .aips-muted { font-size: 12px; }
+.aips-automation input:is([type="radio"], [type="checkbox"]) {
+  appearance: auto; accent-color: var(--aips-primary); width: 16px; height: 16px; flex: none; margin: 0;
+}
+.aips-auto-status {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  padding: 10px 14px; border-radius: 10px; background: var(--aips-subtle-bg); font-size: 13px;
+}
+.aips-auto-status > span { flex: 1 1 180px; overflow-wrap: anywhere; }
+
 /* 极简一键整理主视图 */
 .aips-home-wrap {
   box-sizing: border-box;

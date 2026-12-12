@@ -1,6 +1,8 @@
 import { DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, PLAYLIST_GROUPS } from '../constants.js';
 import { concurrencyLimit, usageLabel } from '../classifier/batches.js';
 import { splitArtistAndTitle } from '../classifier/features.js';
+import { automationOptions } from '../sync/automation.js';
+import { renderAutomationPanel } from './AutomationPanel.js';
 import { createCloudSync } from './CloudSync.js';
 
 const PROVIDERS = {
@@ -49,7 +51,7 @@ export function createSettingsPanel(ctx, service) {
       const loadError = ref('');
       const saving = ref(false);
       const tab = ref('groups');
-      const settings = reactive({ ...DEFAULT_SETTINGS, playlistGroups: {}, playlistRules: {} });
+      const settings = reactive({ ...DEFAULT_SETTINGS, playlistGroups: {}, playlistRules: {}, automation: automationOptions() });
       const playlists = ref([]);
       const editingDescription = ref(null);
       const fetchingPlaylists = ref(false);
@@ -62,6 +64,7 @@ export function createSettingsPanel(ctx, service) {
       const options = () => ({
         classifierMode: settings.classifierMode,
         llmConcurrency: concurrencyLimit(settings.llmConcurrency),
+        automation: automationOptions(settings.automation),
         playlistGroups: { ...settings.playlistGroups },
         playlistRules: JSON.parse(JSON.stringify(settings.playlistRules)),
         activeLlmProfileId: settings.activeLlmProfileId,
@@ -111,7 +114,7 @@ export function createSettingsPanel(ctx, service) {
         loadError.value = '';
         try {
           const s = await service.db.getSettings();
-          Object.assign(settings, s, { playlistGroups: { ...s.playlistGroups }, playlistRules: { ...s.playlistRules } });
+          Object.assign(settings, s, { automation: automationOptions(s.automation), playlistGroups: { ...s.playlistGroups }, playlistRules: { ...s.playlistRules } });
           if (settings.classifierMode !== 'local') settings.classifierMode = 'cloud';
           profiles.value = await service.db.getLlmProfiles();
           if (!profiles.value.length) profiles.value = [{ ...DEFAULT_LLM_PROFILE }];
@@ -133,12 +136,19 @@ export function createSettingsPanel(ctx, service) {
       const save = async () => {
         saving.value = true;
         try {
+          const cfg = settings.automation;
+          if (cfg.enabled) {
+            if (!cfg.startup && !cfg.favorites && !cfg.daily) throw new Error('请至少选择一种自动检查时间');
+            if (cfg.daily && !cfg.time) throw new Error('请设置每日检查时间');
+            if (!cfg.owner) cfg.owner = String(await service.kugou.getCurrentUserId());
+          } else cfg.owner = '';
           for (const p of profiles.value) {
             if (savedProfiles.get(p.id) !== JSON.stringify(p)) await service.db.saveLlmProfile({ ...p });
           }
           const updated = await service.db.saveSettings(options(), JSON.parse(savedOptions.value).playlistRules);
           settings.playlistRules = { ...updated.playlistRules };
           service.kugou.updateSettings(updated);
+          service.automation?.configure(updated.automation);
           for (const id of savedProfiles.keys()) {
             if (!profiles.value.some((p) => p.id === id)) await service.db.deleteLlmProfile(id);
           }
@@ -471,6 +481,7 @@ export function createSettingsPanel(ctx, service) {
         const tabs = [
           { id: 'groups', title: '歌单分组', render: renderGroups },
           { id: 'engine', title: '分类引擎', render: renderEngine },
+          { id: 'auto', title: '自动整理', render: () => renderAutomationPanel(ctx, service, settings, hint, !hasChanges.value) },
           { id: 'ignored', title: '忽略清单', render: renderIgnored },
           { id: 'sync', title: '云同步', render: cloud.render },
         ];
