@@ -17,7 +17,6 @@ export class ScanCache {
     this.db = db;
     this.prefix = 'scan:v1:' + userId + ':';
     this.answerKey = this.prefix + kind;
-    this.writes = Promise.resolve();
     this.full = full;
     this.hits = 0;
     this.answers = new Map();
@@ -72,11 +71,7 @@ export class ScanCache {
   }
 
   async saveAnswers() {
-    // 各并发批次共用写入队列，较慢的旧快照不会覆盖较新的进度。
-    this.writes = this.writes.then(() => {
-      const recent = [...this.answers.values()].filter((row) => Date.now() - row.at < MAX_AGE);
-      return this.db.setKv(this.answerKey, recent.slice(-2000));
-    }).catch(() => {});
-    await this.writes;
+    const recent = [...this.answers.values()].filter((row) => Date.now() - row.at < MAX_AGE);
+    await this.db.setKv(this.answerKey, recent.slice(-2000)).catch(() => {});
   }
 }

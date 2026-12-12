@@ -167,6 +167,8 @@ export class PluginDatabase {
       throw new Error(execRes?.error || '初始化插件数据库表结构失败');
     }
     await this._ensureDefaultLlmProfile();
+    // 旧选项已不参与运行，清理失败时下次启动再试。
+    await this._removeRetiredSettings().catch(() => {});
     return this.db;
   }
 
@@ -202,6 +204,19 @@ export class PluginDatabase {
   }
 
   // ---------- KV & Settings ----------
+
+  async _removeRetiredSettings() {
+    const result = await this.db.get('SELECT value_json FROM kv_store WHERE key = ?', ['settings']);
+    if (!result?.ok) return;
+    const raw = result.row?.value_json;
+    const settings = safeParse(raw, null);
+    if (!settings || typeof settings !== 'object' || !('automation' in settings || 'llmConcurrency' in settings)) return;
+    delete settings.automation;
+    delete settings.llmConcurrency;
+    // 仅清理读到的旧版本，避免覆盖刚刚保存的分组或模型设置。
+    await this.db.run('UPDATE kv_store SET value_json = ?, updated_at = ? WHERE key = ? AND value_json = ?',
+      [JSON.stringify(settings), Date.now(), 'settings', raw]);
+  }
 
   async getKv(key, fallback = null, strict = false) {
     await this._ensureOpen();

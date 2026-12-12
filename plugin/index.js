@@ -29,7 +29,6 @@ const DEFAULT_SETTINGS = {
   throttleMaxMs: 600,
   localThreshold: 0.42,
   llmBatchSize: 18,
-  llmConcurrency: 1,
   fewShotPerTrack: 4,
   fetchAlbumIntro: true,
   fetchLyrics: false,
@@ -146,11 +145,6 @@ __exports.DEFAULT_LLM_PROFILE = DEFAULT_LLM_PROFILE;
 });
 
 __define("./classifier/batches.js", (__require, __exports) => {
-// 并发上限只用于模型请求，歌单写入仍按顺序执行。
-function concurrencyLimit(value) {
-  return Math.min(4, Math.max(1, Math.floor(Number(value)) || 1));
-}
-
 function outputBatchLimit(size, profile, audit = false) {
   // 预留 JSON 外层和曲目 ID，复查还需要理由。实际的输出上限由模型响应校正。
   const tokens = Number(profile?.maxTokens) || 4096;
@@ -161,42 +155,26 @@ class BatchLimitError extends Error {
   constructor() { super('单批内容超出模型限制，请检查模型上下文或输出上限'); }
 }
 
-async function runBatches(items, { size, concurrency, signal, onProgress }, processBatch) {
+async function runBatches(items, { size, signal, onProgress }, processBatch) {
   let limit = Math.max(1, Math.floor(Number(size)) || 18);
-  let next = 0;
-  let started = 0;
-  let completed = 0;
-  let failure;
-  const retry = [];
-  const worker = async () => {
-    while (!failure && (retry.length || next < items.length)) {
-      const start = retry.pop();
-      const batch = start ? start.splice(0, limit) : items.slice(next, next + limit);
-      if (!start) next += batch.length;
-      else if (start.length) retry.push(start);
-      const batchNo = ++started;
-      const totalBatches = started + Math.ceil((items.length - next) / limit) +
-        retry.reduce((n, rows) => n + Math.ceil(rows.length / limit), 0);
-      const progress = { stage: 'llm', done: completed, total: items.length, batchNo, totalBatches };
-      try {
-        onProgress?.(progress);
-        if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
-        await processBatch(batch, progress);
-        completed += batch.length;
-      } catch (err) {
-        if (err instanceof BatchLimitError && batch.length > 1 && !signal?.aborted) {
-          limit = Math.min(limit, Math.floor(batch.length / 2));
-          retry.push(batch);
-          continue;
-        }
-        failure ||= err || new Error('模型请求失败');
-      }
+  let done = 0;
+  let batchNo = 0;
+  while (done < items.length) {
+    if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
+    const batch = items.slice(done, done + limit);
+    const totalBatches = batchNo + Math.ceil((items.length - done) / limit);
+    const progress = { stage: 'llm', done, total: items.length, batchNo: ++batchNo, totalBatches };
+    onProgress?.(progress);
+    if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
+    try {
+      await processBatch(batch, progress);
+      done += batch.length;
+    } catch (err) {
+      if (!(err instanceof BatchLimitError) || batch.length <= 1 || signal?.aborted) throw err;
+      // 保留当前起点，缩小本批和后续批次后依次请求。
+      limit = Math.floor(batch.length / 2);
     }
-  };
-  // 等待在途请求收尾；重试仍占用同一个并发名额。
-  const workers = Math.min(concurrencyLimit(concurrency), Math.ceil(items.length / limit));
-  await Promise.all(Array.from({ length: workers }, worker));
-  if (failure) throw failure;
+  }
 }
 
 function usageMeter() {
@@ -221,7 +199,6 @@ function usageLabel(meter) {
   return `模型请求 ${meter.calls} 次 · ${tokenText}`;
 }
 
-__exports.concurrencyLimit = concurrencyLimit;
 __exports.outputBatchLimit = outputBatchLimit;
 __exports.runBatches = runBatches;
 __exports.usageMeter = usageMeter;
@@ -685,7 +662,6 @@ class ScanCache {
     this.db = db;
     this.prefix = 'scan:v1:' + userId + ':';
     this.answerKey = this.prefix + kind;
-    this.writes = Promise.resolve();
     this.full = full;
     this.hits = 0;
     this.answers = new Map();
@@ -740,12 +716,8 @@ class ScanCache {
   }
 
   async saveAnswers() {
-    // 各并发批次共用写入队列，较慢的旧快照不会覆盖较新的进度。
-    this.writes = this.writes.then(() => {
-      const recent = [...this.answers.values()].filter((row) => Date.now() - row.at < MAX_AGE);
-      return this.db.setKv(this.answerKey, recent.slice(-2000));
-    }).catch(() => {});
-    await this.writes;
+    const recent = [...this.answers.values()].filter((row) => Date.now() - row.at < MAX_AGE);
+    await this.db.setKv(this.answerKey, recent.slice(-2000)).catch(() => {});
   }
 }
 
@@ -923,6 +895,8 @@ class PluginDatabase {
       throw new Error(execRes?.error || '初始化插件数据库表结构失败');
     }
     await this._ensureDefaultLlmProfile();
+    // 旧选项已不参与运行，清理失败时下次启动再试。
+    await this._removeRetiredSettings().catch(() => {});
     return this.db;
   }
 
@@ -958,6 +932,19 @@ class PluginDatabase {
   }
 
   // ---------- KV & Settings ----------
+
+  async _removeRetiredSettings() {
+    const result = await this.db.get('SELECT value_json FROM kv_store WHERE key = ?', ['settings']);
+    if (!result?.ok) return;
+    const raw = result.row?.value_json;
+    const settings = safeParse(raw, null);
+    if (!settings || typeof settings !== 'object' || !('automation' in settings || 'llmConcurrency' in settings)) return;
+    delete settings.automation;
+    delete settings.llmConcurrency;
+    // 仅清理读到的旧版本，避免覆盖刚刚保存的分组或模型设置。
+    await this.db.run('UPDATE kv_store SET value_json = ?, updated_at = ? WHERE key = ? AND value_json = ?',
+      [JSON.stringify(settings), Date.now(), 'settings', raw]);
+  }
 
   async getKv(key, fallback = null, strict = false) {
     await this._ensureOpen();
@@ -3496,7 +3483,7 @@ class ClassificationOrchestrator {
 
     let llmUsedCount = 0;
     await runBatches(toLlm, {
-      size: batchSize, concurrency: settings.llmConcurrency, signal, onProgress,
+      size: batchSize, signal, onProgress,
     }, async (chunk, { batchNo, totalBatches }) => {
       let saved = false;
       try {
@@ -3922,12 +3909,7 @@ async function executeSyncPlan({
   profiles,
   settings,
   onNavigateDetail,
-  externalSignal,
 }) {
-  if (externalSignal?.aborted) throw new DOMException('已停止', 'AbortError');
-  if (plan.automatic && (plan.removals?.length || plan.ignoreEntries?.length || plan.feedbackEntries?.length)) {
-    throw new Error('自动整理仅允许新增');
-  }
   const runId = makeRunId();
   const profileById = new Map((profiles || []).map((p) => [String(p.listId), p]));
 
@@ -3967,7 +3949,7 @@ async function executeSyncPlan({
 
   const taskHandle = ctx.tasks.register({
     id: `ai-sync:${runId}`,
-    title: plan.automatic ? 'AI 歌单自动新增' : 'AI 分类歌单后台同步',
+    title: 'AI 分类歌单后台同步',
     subtitle: `计划清理 ${plannedRemoveCount} 条 · 新增 ${plannedAddCount} 条`,
     status: 'running',
     progress: 0,
@@ -3986,9 +3968,9 @@ async function executeSyncPlan({
     ],
   });
 
-  const signal = externalSignal ? AbortSignal.any([externalSignal, taskHandle.signal]) : taskHandle.signal;
+  const signal = taskHandle.signal;
   const runItemsLog = [];
-  const context = { userId: plan.userId, retryOf: plan.retryOf, audit: plan.audit, automatic: plan.automatic };
+  const context = { userId: plan.userId, retryOf: plan.retryOf, audit: plan.audit };
   const retryIds = new Map((plan.retryItems || []).map((row) => [
     [row.action, row.listId, row.trackKey].join(':'), row.id,
   ]));
@@ -4040,15 +4022,11 @@ async function executeSyncPlan({
     const { liked, aiPlaylists } = kugouClient.classifyOwnedPlaylists(catalog, userId, settings.prefix);
     const owned = new Set(aiPlaylists.map((p) => p.listId));
     if (involvedListIds.some((id) => !owned.has(id))) throw new Error('目标歌单已变化，请重新扫描');
-    if (plan.automatic && plan.additions.some((target) =>
-        !aiPlaylists.some((list) => list.listId === target.listId && list.name === target.listName))) {
-      throw new Error('目标歌单已更改，自动新增已停止');
-    }
     const freshLiked = await kugouClient.readPlaylistTracks(liked.listId, liked.name, signal);
     likedCountBefore = freshLiked.tracks.length;
     const likedKeySet = buildMatchKeySet(freshLiked.tracks);
 
-    if (plannedRemoveCount > 0 || plan.automatic) {
+    if (plannedRemoveCount > 0) {
       const lastCount = await db.getLastLikedCount();
       const cb = checkCircuitBreaker(likedCountBefore, lastCount, settings.circuitBreakerDropRatio ?? 0.2);
       if (cb.tripped) {
@@ -4160,9 +4138,6 @@ async function executeSyncPlan({
       if (signal.aborted) throw new DOMException('任务已中止', 'AbortError');
       updateTaskItem(listId, { status: 'running', detail: `正在新增 ${group.tracks.length} 首...` });
 
-      if (plan.automatic && String(await kugouClient.getCurrentUserId(signal)) !== String(plan.userId)) {
-        throw new Error('账号已切换，自动新增已停止');
-      }
       const { succeeded, failed } = await safeAddTracksToPlaylist({
         kugouClient,
         listId,
@@ -4436,220 +4411,6 @@ function buildRetryPlan({ runId, rows, library, playlistStore }) {
 }
 
 __exports.buildRetryPlan = buildRetryPlan;
-
-});
-
-__define("./sync/automation.js", (__require, __exports) => {
-const { previewRemovals } = __require("./sync/preview.js");
-const { enforcePlaylistConstraints } = __require("./classifier/rules.js");
-const { executeSyncPlan } = __require("./sync/runner.js");
-
-function automationOptions(input = {}) {
-  return {
-    enabled: input?.enabled === true,
-    owner: String(input?.owner || ''),
-    startup: input?.startup !== false,
-    favorites: input?.favorites !== false,
-    daily: input?.daily === true,
-    time: /^([01]\d|2[0-3]):[0-5]\d$/.test(input?.time) ? input.time : '20:00',
-    mode: ['preview', 'notify', 'add'].includes(input?.mode) ? input.mode : 'preview',
-  };
-}
-
-function nextDailyDelay(time, now = new Date()) {
-  const [hour, minute] = time.split(':').map(Number);
-  const next = new Date(now);
-  next.setHours(hour, minute, 0, 0);
-  if (next <= now) next.setDate(next.getDate() + 1);
-  return next - now;
-}
-
-function favoritesOf(store) {
-  if (!store?.favoritesLoaded || store.favoritesLoading || !Array.isArray(store.favorites)) return null;
-  return new Set(store.favorites.map((song) => {
-    const id = song?.mixSongId || song?.mixsongid || song?.mixId || song?.id || song?.hash;
-    return String(id || song);
-  }));
-}
-
-// 单独构造只增不删的计划，任何一首需要人工处理时整批留在预览中。
-function automaticAddPlan(snapshot) {
-  const { diff, predictions, profiles, userId, liked } = snapshot;
-  if (diff.circuitBreaker.tripped || previewRemovals(snapshot).length || snapshot.warnings.length) return null;
-  const groups = new Map();
-  for (const item of predictions) {
-    if (item.skipped || item.localUnhearted || item.ignorePermanent || item.needsReview ||
-        item.manuallyEdited || item.requestFailed || !item.isCompletelyNew) return null;
-    if (snapshot.effectiveMode === 'cloud' &&
-        !['cloud-llm', 'local-llm', 'llm-cache', 'manual-memory'].includes(item.source)) return null;
-    const checked = enforcePlaylistConstraints(item.selectedListIds, profiles, item.missingDimensions);
-    if (!checked.valid || checked.listIds.length !== item.selectedListIds.length) return null;
-    for (const id of checked.listIds) {
-      const target = profiles.find((p) => p.listId === id);
-      if (!target) return null;
-      if (!groups.has(id)) groups.set(id, { listId: id, listName: target.name, tracks: [] });
-      groups.get(id).tracks.push(item.track);
-    }
-  }
-  if (!groups.size) return null;
-  return {
-    automatic: true, userId, likedCountBefore: liked.tracks.length, additions: [...groups.values()], removals: [],
-  };
-}
-
-class AutomaticOrganizer {
-  constructor(service) {
-    this.service = service;
-    this.state = service.ctx.vue?.ref?.(null) || { value: null };
-    this.settings = automationOptions();
-    this.pending = null;
-    this.running = null;
-    this.frontOpen = false;
-  }
-
-  configure(input, startup = false) {
-    this.stop();
-    this.settings = automationOptions(input);
-    const cfg = this.settings;
-    if (!cfg.enabled || !cfg.owner) return;
-    if (startup && cfg.startup) this.schedule('启动检查', 12000);
-    if (cfg.daily) {
-      const arm = () => {
-        this.dailyTimer = setTimeout(() => {
-          this.schedule('定时检查', 0);
-          arm();
-        }, nextDailyDelay(cfg.time));
-        this.dailyTimer.unref?.();
-      };
-      arm();
-    }
-    if (cfg.favorites && this.service.ctx.stores?.playlist) {
-      const get = () => favoritesOf(this.service.ctx.stores?.playlist);
-      let previous = get();
-      const changed = (current) => {
-        if (!current) {
-          if (!this.service.ctx.stores?.playlist?.favoritesLoaded) previous = null;
-          return;
-        }
-        if (previous && [...current].some((id) => !previous.has(id))) this.schedule('新增红心', 8000);
-        previous = current;
-      };
-      if (this.service.ctx.vue?.watch) this.unwatch = this.service.ctx.vue.watch(get, changed);
-      else {
-        this.poll = setInterval(() => changed(get()), 10000);
-        this.poll.unref?.();
-      }
-    }
-  }
-
-  schedule(reason, delay) {
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.run(reason), delay);
-    this.timer.unref?.();
-  }
-
-  clear() {
-    this.pending = null;
-    this.state.value = null;
-  }
-
-  stop() {
-    clearTimeout(this.timer);
-    clearTimeout(this.dailyTimer);
-    clearInterval(this.poll);
-    this.unwatch?.();
-    this.unwatch = null;
-    this.controller?.abort();
-    this.settings = automationOptions();
-    this.clear();
-  }
-
-  run(reason, dryRun = false) {
-    const cfg = this.settings;
-    if (!cfg.enabled || !cfg.owner) return;
-    if (this.running || this.service.syncBusy || this.frontOpen) {
-      if (!dryRun && reason === '新增红心') this.schedule(reason, 60000);
-      if (dryRun) this.service.ctx.toast?.info?.('请先关闭预览或体检，等待当前操作完成');
-      return;
-    }
-    const controller = this.controller = new AbortController();
-    this.clear();
-    this.state.value = { busy: true, message: reason + '进行中…' };
-    this.running = this.service.withSyncLock(() => this.check(cfg, reason, dryRun, controller.signal))
-      .catch((err) => {
-        if (cfg !== this.settings) return;
-        const message = err?.name === 'AbortError' ? '自动整理已停止' : '自动检查未完成，请核对登录、设置或整理记录';
-        this.state.value = { message };
-        if (cfg.mode !== 'preview' || dryRun) this.service.ctx.toast?.warning?.(message);
-      }).finally(() => {
-        this.running = null;
-        this.controller = null;
-      });
-    return this.running;
-  }
-
-  async check(cfg, reason, dryRun, signal) {
-    const service = this.service;
-    const publish = (message, state = {}) => {
-      if (cfg !== this.settings) return;
-      this.state.value = { message, ...state };
-      if ((cfg.mode !== 'preview' && (state.pending || state.written)) || dryRun) service.ctx.toast?.info?.(message);
-    };
-    if (JSON.stringify(automationOptions((await service.db.getSettings(true)).automation)) !== JSON.stringify(cfg)) {
-      return publish('自动整理设置已更改，请重新保存');
-    }
-    if (await service.drafts.read(cfg.owner)) return publish('有本机草稿，自动整理已暂停');
-    if (String(await service.kugou.getCurrentUserId(signal)) !== cfg.owner) {
-      return publish('当前账号与启用时不同，自动整理已暂停');
-    }
-    const snap = await service.buildPreview(null, signal, false, false, cfg.owner);
-    if (signal.aborted) throw new DOMException('已停止', 'AbortError');
-    const settings = await service.db.getSettings(true);
-    if (JSON.stringify(automationOptions(settings.automation)) !== JSON.stringify(cfg) ||
-        String(await service.kugou.getCurrentUserId(signal)) !== cfg.owner) {
-      return publish('账号或设置发生变化，本次自动整理已停止');
-    }
-    const count = snap.predictions.length;
-    const remove = previewRemovals(snap).length;
-    if (!count && !remove) return publish(reason + '完成，暂无待整理歌曲');
-    const plan = !dryRun && cfg.mode === 'add' && automaticAddPlan(snap);
-    if (!plan) {
-      this.pending = snap;
-      return publish(`${reason} · 待归类 ${count} 首 · 待清理 ${remove} 条，请在插件中核对`, { pending: true });
-    }
-    service.checkPreviewGroups(settings, snap);
-    if (this.frontOpen || await service.drafts.read(cfg.owner)) return publish('已有手动调整，自动整理已暂停');
-    if (signal.aborted) throw new DOMException('已停止', 'AbortError');
-    const result = await executeSyncPlan({
-      ctx: service.ctx, db: service.db, kugouClient: service.kugou, plan, profiles: snap.profiles,
-      settings, externalSignal: signal,
-    });
-    publish(`自动整理新增 ${result.actualAdd} 条` +
-      (result.failedAdds.length ? '，部分失败，请查看整理记录' : '，可在整理记录中撤销'), { written: true });
-  }
-
-  async openPreview() {
-    return this.service.withSyncLock(async () => {
-      const snap = this.pending;
-      if (!snap) throw new Error('请重新扫描');
-      if (Date.now() - snap.scannedAt > 86400000 ||
-          String(await this.service.kugou.getCurrentUserId()) !== String(snap.userId)) {
-        this.clear();
-        throw new Error('账号已切换或预览已过期，请重新扫描');
-      }
-      this.service.checkPreviewGroups(await this.service.db.getSettings(true), snap);
-      if (this.pending !== snap) throw new Error('自动预览已变化，请重新扫描');
-      this.clear();
-      this.service.lastSnapshot = snap;
-      return snap;
-    });
-  }
-}
-
-__exports.automationOptions = automationOptions;
-__exports.nextDailyDelay = nextDailyDelay;
-__exports.automaticAddPlan = automaticAddPlan;
-__exports.AutomaticOrganizer = AutomaticOrganizer;
 
 });
 
@@ -5150,7 +4911,6 @@ const { prepareMoves, previewRemovals } = __require("./sync/preview.js");
 const { executeSyncPlan, rollbackSyncRun } = __require("./sync/runner.js");
 const { auditSuggestions, buildAuditPlan, inspectLibrary } = __require("./sync/health.js");
 const { buildRetryPlan } = __require("./sync/retry.js");
-const { AutomaticOrganizer } = __require("./sync/automation.js");
 const { ConfigSync } = __require("./sync/config.js");
 
 class AiPlaylistSyncService {
@@ -5158,7 +4918,6 @@ class AiPlaylistSyncService {
     this.ctx = ctx;
     this.db = new PluginDatabase(ctx);
     this.drafts = new PreviewDrafts(this.db);
-    this.automation = new AutomaticOrganizer(this);
     this.configSync = new ConfigSync(ctx, this.db);
     this.kugou = new KugouClient(ctx);
     this.llmClient = new LlmClient(ctx, (usage) => this.db.recordUsage(usage));
@@ -5172,14 +4931,11 @@ class AiPlaylistSyncService {
     await this.db.pruneExpiredCaches().catch(() => {});
     const settings = await this.db.getSettings();
     this.kugou.updateSettings(settings);
-    this.automation.configure(settings.automation, true);
     const sync = await this.configSync.status().catch(() => ({}));
     if (sync.auto) this.ctx.toast.info('云同步待解锁，请在设置中输入同步口令以检查更新');
   }
 
   async dispose() {
-    this.automation.stop();
-    await this.automation.running;
     this.configSync.lock();
     await this.drafts.writes;
     await this.db.close();
@@ -5271,8 +5027,7 @@ class AiPlaylistSyncService {
   }
 
   // 分类前批量补齐说明，单曲重判与常规分类共用。生成失败不影响歌曲分类。
-  async completeDescriptions(settings, profiles, llmProfile, report, signal, quiet = false) {
-    const toast = quiet ? null : this.ctx.toast;
+  async completeDescriptions(settings, profiles, llmProfile, report, signal) {
     if (!llmProfile?.baseUrl || !llmProfile.model) return;
     const missing = profiles.filter((p) => p.enabled !== false && !p.description?.trim());
     if (!missing.length) return;
@@ -5300,17 +5055,17 @@ class AiPlaylistSyncService {
       count = result.count;
       for (const p of profiles) p.description = result.rules[p.listId]?.description || '';
     } catch {
-      toast?.warning?.('分组说明未能保存，将按原有设置继续分类');
+      this.ctx.toast?.warning?.('分组说明未能保存，将按原有设置继续分类');
       return;
     }
     const remaining = missing.filter((p) => !p.description).length;
-    if (remaining) toast?.warning?.(`还有 ${remaining} 张歌单缺少说明，下次 AI 分类时会重新尝试`);
-    else if (count) toast?.success?.(`已补齐 ${count} 张歌单的分组说明，可在设置中微调`);
+    if (remaining) this.ctx.toast?.warning?.(`还有 ${remaining} 张歌单缺少说明，下次 AI 分类时会重新尝试`);
+    else if (count) this.ctx.toast?.success?.(`已补齐 ${count} 张歌单的分组说明，可在设置中微调`);
     if (count) {
       try {
         await this.configSync.afterSave('playlistRules');
       } catch {
-        toast?.warning?.('分组说明已保存在本机，请到云同步中核对上传状态');
+        this.ctx.toast?.warning?.('分组说明已保存在本机，请到云同步中核对上传状态');
       }
     }
   }
@@ -5324,15 +5079,12 @@ class AiPlaylistSyncService {
    * 5. 按所选模式（cloud / local）运行分类推荐
    */
   async scanAndPreview(onStatus = null, signal = null, { full = false, restore = false } = {}) {
-    return this.withSyncLock(async () => {
-      this.automation.clear();
-      return this.buildPreview(onStatus, signal, full, restore);
-    });
+    return this.withSyncLock(() => this.buildPreview(onStatus, signal, full, restore));
   }
 
-  async buildPreview(onStatus, signal, full, restore, backgroundOwner = null) {
+  async buildPreview(onStatus, signal, full, restore) {
     const meter = usageMeter();
-    if (!backgroundOwner) this.lastScanUsage = meter;
+    this.lastScanUsage = meter;
     const settings = await this.db.getSettings(true);
     this.kugou.updateSettings(settings);
 
@@ -5341,7 +5093,7 @@ class AiPlaylistSyncService {
     };
 
     const { userId, liked, otherOwned, likedData, aiLoaded, profiles, ignoredTracks, diff, cache } =
-      await this.readLibrary(settings, { full: full || restore, signal, report, expectedUser: backgroundOwner });
+      await this.readLibrary(settings, { full: full || restore, signal, report });
     const draft = restore ? await this.drafts.read(userId) : null;
     if (restore && !draft) throw new Error('当前账号没有可恢复的草稿');
     cache.full = full;
@@ -5349,16 +5101,8 @@ class AiPlaylistSyncService {
     const aiMode = settings.classifierMode !== 'local';
     const llmProfile = aiMode ? { ...await this.getActiveLlmProfile(settings), meter } : null;
     if (full) await cache.saveAnswers();
-    if (backgroundOwner) {
-      if (String(await this.kugou.getCurrentUserId(signal)) !== backgroundOwner) throw new Error('账号已切换');
-      if (aiMode && diff.toClassify.length && (!llmProfile.model || !llmProfile.baseUrl ||
-          (llmProfile.baseUrl === DEFAULT_LLM_PROFILE.baseUrl && !llmProfile.apiKey))) {
-        throw new Error('请先配置模型或使用纯本地模式');
-      }
-    }
-    if (aiMode && (diff.toClassify.length || (!backgroundOwner &&
-        (full || llmProfile.apiKey || llmProfile.baseUrl !== DEFAULT_LLM_PROFILE.baseUrl)))) {
-      await this.completeDescriptions(settings, profiles, llmProfile, report, signal, !!backgroundOwner);
+    if (aiMode && (diff.toClassify.length || full || llmProfile.apiKey || llmProfile.baseUrl !== DEFAULT_LLM_PROFILE.baseUrl)) {
+      await this.completeDescriptions(settings, profiles, llmProfile, report, signal);
     }
 
     let classifyResult = { predictions: [], warnings: [], llmUsedCount: 0, effectiveMode: settings.classifierMode };
@@ -5492,7 +5236,7 @@ class AiPlaylistSyncService {
     };
 
     if (draft) snap.restored = this.drafts.restore(snap, draft);
-    if (!backgroundOwner) this.lastSnapshot = snap;
+    this.lastSnapshot = snap;
     return snap;
   }
 
@@ -5517,7 +5261,7 @@ class AiPlaylistSyncService {
       let failure = '';
       try {
         await runBatches(selected, {
-          size: limit, concurrency: settings.llmConcurrency, signal,
+          size: limit, signal,
           onProgress: ({ done, total }) => onProgress?.(done, total),
         }, async (batch) => {
           if (snap !== this.lastSnapshot) throw new Error('预览已更新，请重新选择');
@@ -5689,7 +5433,8 @@ class AiPlaylistSyncService {
     });
   }
 
-  checkPreviewGroups(settings, snap = this.lastSnapshot) {
+  checkPreviewGroups(settings) {
+    const snap = this.lastSnapshot;
     if (snap.ruleVersion && snap.ruleVersion !== JSON.stringify(settings.playlistRules || {})) {
       throw new Error('分组说明已更改，请重新扫描并核对预览');
     }
@@ -5771,7 +5516,7 @@ class AiPlaylistSyncService {
       let stopped = false;
       try {
         await runBatches(pending, {
-          size: outputBatchLimit(settings.llmBatchSize, llmProfile, true), concurrency: settings.llmConcurrency, signal,
+          size: outputBatchLimit(settings.llmBatchSize, llmProfile, true), signal,
           onProgress: ({ done }) => onProgress?.(cachedCount + done, chosen.length),
         }, async (batch) => {
           const { results } = await this.llmClient.classifyBatch(llmProfile, batch, health.profiles, signal);
@@ -5990,7 +5735,6 @@ function createHealthPanel(ctx, service, { busy, statusText, resetHome, finish, 
   let controller;
   const selected = computed(() => (result.value?.changes || []).filter((row) => picks.value.has(row.key)));
   const reset = () => {
-    if (report.value && service.automation) service.automation.frontOpen = false;
     report.value = null;
     result.value = null;
     confirming.value = false;
@@ -6019,10 +5763,7 @@ function createHealthPanel(ctx, service, { busy, statusText, resetHome, finish, 
   const start = () => run(async (signal) => {
     resetHome();
     reset();
-    service.automation?.clear();
-    if (service.automation) service.automation.frontOpen = false;
     report.value = await service.checkHealth((msg) => { statusText.value = msg; }, signal);
-    if (service.automation) service.automation.frontOpen = true;
     issue.value = ISSUES.find(([id]) => report.value.issues[id].length)?.[0] || 'missing';
   });
   const audit = () => run(async (signal) => {
@@ -6387,10 +6128,6 @@ function createMainPage(ctx, service, { openSettings }) {
       // 主视图默认极简「一键整理」，历史记录独立轻量切换
       const viewMode = ref('home'); // 'home' | 'history'
 
-      const auto = service.automation;
-      const autoStatus = computed(() => auto?.state.value);
-      const frontOpen = (value) => { if (auto) auto.frontOpen = value; };
-      ctx.vue.onUnmounted?.(() => { frontOpen(false); });
       const busy = ref(false);
       const scanning = ref(false);
       const stopping = ref(false);
@@ -6542,11 +6279,10 @@ function createMainPage(ctx, service, { openSettings }) {
       onMounted(loadInitial);
 
       // ---------- 核心：一键整理（扫描差异 → 展示预览 → 确认后后台执行） ----------
-      const handleScanPreview = async (full = false, restore = false, automatic = false) => {
+      const handleScanPreview = async (full = false, restore = false) => {
         if (busy.value) return;
         busy.value = true;
         health.reset();
-        frontOpen(false);
         batchTarget.value = '';
         discardPending.value = false;
         draftStatus.value = '';
@@ -6564,7 +6300,7 @@ function createMainPage(ctx, service, { openSettings }) {
         try {
           const s = await service.db.getSettings();
           currentMode.value = s.classifierMode || 'cloud';
-          const res = automatic ? await auto.openPreview() : await service.scanAndPreview((msg) => {
+          const res = await service.scanAndPreview((msg) => {
             if (!stopping.value) statusText.value = msg;
           }, scanController.signal, { full, restore });
           snapshot.value = res;
@@ -6583,7 +6319,6 @@ function createMainPage(ctx, service, { openSettings }) {
             ctx.toast.success('歌单已是最新状态，无需整理');
           } else {
             previewOpen.value = true;
-            frontOpen(true);
             previewSubTab.value = res.predictions.length > 0 ? 'classify' : 'cleanup';
           }
         } catch (err) {
@@ -6699,7 +6434,6 @@ function createMainPage(ctx, service, { openSettings }) {
         const ignored = songs.filter((s) => s.ignored).length;
         const failed = res.failedAdds.length;
         previewOpen.value = false;
-        frontOpen(false);
         organizeReport.value = {
           runId: res.runId,
           status: failed ? 'partial' : 'completed',
@@ -6770,8 +6504,6 @@ function createMainPage(ctx, service, { openSettings }) {
           // 部分完成也会改变可撤销的范围，丢弃旧预览并从数据库刷新状态。
           if (organizeReport.value?.runId === runId) organizeReport.value = null;
           health.reset();
-          frontOpen(false);
-          auto?.clear();
           snapshot.value = null;
           previewOpen.value = false;
           await refreshHistory();
@@ -6796,35 +6528,20 @@ function createMainPage(ctx, service, { openSettings }) {
         ].filter(Boolean).join(' · ');
 
         return h('div', { class: 'aips-home-wrap' }, [
-          autoStatus.value ? h('div', { class: 'aips-auto-status', role: 'status' }, [
-            h('span', null, autoStatus.value.message),
-            autoStatus.value.pending ? h('button', {
-              class: 'aips-btn aips-btn-sm aips-btn-primary', disabled: busy.value,
-              onClick: () => handleScanPreview(false, false, true),
-            }, '查看自动预览') : null,
-            autoStatus.value.written ? h('button', {
-              class: 'aips-btn aips-btn-sm', disabled: busy.value,
-              onClick: () => { viewMode.value = 'history'; searchHistory(); },
-            }, '查看记录') : null,
-            h('button', {
-              class: 'aips-btn aips-btn-sm', disabled: busy.value,
-              onClick: () => autoStatus.value.busy ? auto.controller?.abort() : auto.clear(),
-            }, autoStatus.value.busy ? '停止自动检查' : '关闭'),
-          ]) : null,
           // 核心一键操作卡片
           h('section', { class: ['aips-hero-card', hasPreview || rep ? 'is-compact' : ''] }, [
             h('div', { class: 'aips-hero-title' }, '一键整理『我喜欢』分类歌单'),
             h(
               'p',
               { class: 'aips-hero-desc' },
-              '自动扫描取消红心与新增红心并智能归类，预览确认后在后台安全同步，同时保护年代歌单开头顺序'
+              '点击整理后扫描红心变化并生成分类预览。确认后再同步，保留年代歌单开头的代表曲顺序。'
             ),
             h('div', { class: 'aips-hero-actions' }, [
               h(
                 'button',
                 {
                   type: 'button', class: 'aips-btn aips-btn-primary aips-btn-hero',
-                  disabled: !!autoStatus.value?.busy || stopping.value || (busy.value && !scanning.value),
+                  disabled: stopping.value || (busy.value && !scanning.value),
                   onClick: () => {
                     if (!scanning.value) return handleScanPreview(false);
                     stopping.value = true;
@@ -6835,12 +6552,12 @@ function createMainPage(ctx, service, { openSettings }) {
                 stopping.value ? '正在停止…' : scanning.value ? '停止扫描' : canResume.value ? '继续扫描' : '一键整理歌单'
               ),
               h('button', {
-                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value || !!autoStatus.value?.busy,
+                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value,
                 title: '重新读取全部歌单，为待分类曲目重新生成推荐',
                 onClick: () => handleScanPreview(true),
               }, '完整扫描'),
               draftAvailable.value && !previewOpen.value ? h('button', {
-                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value || !!autoStatus.value?.busy,
+                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value,
                 title: '重新核对歌单后恢复最近 24 小时内的手动调整，可能重新请求模型',
                 onClick: () => handleScanPreview(false, true),
               }, '恢复草稿') : null,
@@ -6849,7 +6566,7 @@ function createMainPage(ctx, service, { openSettings }) {
                 onBlur: () => { discardPending.value = false; },
               }, discardPending.value ? '确认丢弃' : '丢弃草稿') : null,
               h('button', {
-                class: 'aips-btn aips-btn-hero-sub', disabled: !!autoStatus.value?.busy || (busy.value && !health.checking.value),
+                class: 'aips-btn aips-btn-hero-sub', disabled: busy.value && !health.checking.value,
                 onClick: health.checking.value ? health.stop : health.start,
               }, health.checking.value ? '停止检查' : '歌单体检'),
             ]),
@@ -7058,7 +6775,7 @@ function createMainPage(ctx, service, { openSettings }) {
               ]),
               h('div', { class: 'aips-row-gap' }, [
                 draftStatus.value ? h('span', { class: 'aips-muted aips-text-xs' }, draftStatus.value) : null,
-                h('button', { class: 'aips-btn aips-btn-sm', disabled: busy.value, onClick: () => { previewOpen.value = false; frontOpen(false); } }, '关闭预览'),
+                h('button', { class: 'aips-btn aips-btn-sm', disabled: busy.value, onClick: () => (previewOpen.value = false) }, '关闭预览'),
                 h(
                   'button',
                   {
@@ -7344,7 +7061,6 @@ function createMainPage(ctx, service, { openSettings }) {
                   class: 'aips-btn aips-btn-sm',
                   onClick: () => {
                     viewMode.value = viewMode.value === 'home' ? 'history' : 'home';
-                    if (viewMode.value === 'history' && autoStatus.value?.written) searchHistory();
                     if (viewMode.value === 'home') {
                       historyQuery.value = '';
                       onlyFailed.value = false;
@@ -7368,61 +7084,6 @@ function createMainPage(ctx, service, { openSettings }) {
 }
 
 __exports.createMainPage = createMainPage;
-
-});
-
-__define("./ui/AutomationPanel.js", (__require, __exports) => {
-function renderAutomationPanel(ctx, service, settings, hint, saved) {
-  const { h } = ctx.vue;
-  const cfg = settings.automation;
-  const status = service.automation?.state.value;
-  const checkbox = (key, label) => h('label', { class: 'aips-auto-check' }, [
-    h('input', { type: 'checkbox', checked: cfg[key],
-      onChange: (e) => { cfg[key] = e.target.checked; } }),
-    label,
-  ]);
-  const modes = [
-    ['preview', '仅生成预览', '有改动时，在插件首页显示预览入口。'],
-    ['notify', '通知我确认', '发现改动时在 EchoMusic 内提醒，确认后才写入。'],
-    ['add', '自动新增', '仅当整批都是全新歌曲、无需复核或清理时自动写入。其余情况都通知你确认。'],
-  ];
-  return h('section', { class: 'aips-settings-pane aips-automation' }, [
-    checkbox('enabled', '启用自动整理'),
-    hint('只在本机 EchoMusic 运行期间生效，首次启用时绑定当前酷狗账号。使用大模型时，自动检查会发送分类所需的歌曲和歌单资料，可能消耗额度。'),
-    cfg.enabled ? h('div', { class: 'aips-auto-options' }, [
-      h('strong', null, '何时检查'),
-      checkbox('startup', '启动 EchoMusic 后'),
-      checkbox('favorites', '新增红心后'),
-      h('div', { class: 'aips-row-gap' }, [
-        checkbox('daily', '每天定时'),
-        h('input', {
-          type: 'time', class: 'aips-input aips-input-sm', 'aria-label': '每日检查时间',
-          value: cfg.time, disabled: !cfg.daily,
-          onInput: (event) => { cfg.time = event.target.value; },
-        }),
-      ]),
-      h('strong', null, '发现改动时'),
-      ...modes.map(([id, title, desc]) => h('label', {
-        class: ['aips-auto-mode', cfg.mode === id ? 'is-selected' : ''],
-      }, [
-        h('input', { type: 'radio', name: 'aips-automation-mode', checked: cfg.mode === id,
-          onChange: () => { cfg.mode = id; } }),
-        h('span', null, [h('strong', null, title), h('span', { class: 'aips-muted' }, desc)]),
-      ])),
-      hint('移出歌曲始终需要手动确认。有未处理的草稿、预览或体检时暂停自动整理。切换账号后需关闭并保存，再为新账号启用。'),
-      h('div', { class: 'aips-row-gap' }, [
-        h('button', {
-          class: 'aips-btn aips-btn-sm', type: 'button', disabled: !saved || !!status?.busy,
-          onClick: () => service.automation.run('试运行', true),
-        }, '试运行（仅预览）'),
-        h('span', { class: 'aips-muted aips-text-xs', role: 'status' },
-          !saved ? '保存设置后可试运行' : status?.message || '等待下一次检查'),
-      ]),
-    ]) : null,
-  ]);
-}
-
-__exports.renderAutomationPanel = renderAutomationPanel;
 
 });
 
@@ -7526,7 +7187,6 @@ function createCloudSync(ctx, service, { button, hint, icon, hasChanges, reload 
     await refresh();
     if (settings) {
       service.kugou.updateSettings(settings);
-      service.automation?.configure(settings.automation);
       await reload();
     }
     const result = plan.upload ? '配置已加密上传并校验'
@@ -7685,10 +7345,8 @@ __exports.createCloudSync = createCloudSync;
 
 __define("./ui/SettingsPanel.js", (__require, __exports) => {
 const { DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, PLAYLIST_GROUPS } = __require("./constants.js");
-const { concurrencyLimit, usageLabel } = __require("./classifier/batches.js");
+const { usageLabel } = __require("./classifier/batches.js");
 const { splitArtistAndTitle } = __require("./classifier/features.js");
-const { automationOptions } = __require("./sync/automation.js");
-const { renderAutomationPanel } = __require("./ui/AutomationPanel.js");
 const { createCloudSync } = __require("./ui/CloudSync.js");
 
 const PROVIDERS = {
@@ -7737,7 +7395,7 @@ function createSettingsPanel(ctx, service) {
       const loadError = ref('');
       const saving = ref(false);
       const tab = ref('groups');
-      const settings = reactive({ ...DEFAULT_SETTINGS, playlistGroups: {}, playlistRules: {}, automation: automationOptions() });
+      const settings = reactive({ ...DEFAULT_SETTINGS, playlistGroups: {}, playlistRules: {} });
       const playlists = ref([]);
       const editingDescription = ref(null);
       const fetchingPlaylists = ref(false);
@@ -7749,8 +7407,6 @@ function createSettingsPanel(ctx, service) {
       const savedOptions = ref('');
       const options = () => ({
         classifierMode: settings.classifierMode,
-        llmConcurrency: concurrencyLimit(settings.llmConcurrency),
-        automation: automationOptions(settings.automation),
         playlistGroups: { ...settings.playlistGroups },
         playlistRules: JSON.parse(JSON.stringify(settings.playlistRules)),
         activeLlmProfileId: settings.activeLlmProfileId,
@@ -7800,7 +7456,7 @@ function createSettingsPanel(ctx, service) {
         loadError.value = '';
         try {
           const s = await service.db.getSettings();
-          Object.assign(settings, s, { automation: automationOptions(s.automation), playlistGroups: { ...s.playlistGroups }, playlistRules: { ...s.playlistRules } });
+          Object.assign(settings, s, { playlistGroups: { ...s.playlistGroups }, playlistRules: { ...s.playlistRules } });
           if (settings.classifierMode !== 'local') settings.classifierMode = 'cloud';
           profiles.value = await service.db.getLlmProfiles();
           if (!profiles.value.length) profiles.value = [{ ...DEFAULT_LLM_PROFILE }];
@@ -7822,19 +7478,12 @@ function createSettingsPanel(ctx, service) {
       const save = async () => {
         saving.value = true;
         try {
-          const cfg = settings.automation;
-          if (cfg.enabled) {
-            if (!cfg.startup && !cfg.favorites && !cfg.daily) throw new Error('请至少选择一种自动检查时间');
-            if (cfg.daily && !cfg.time) throw new Error('请设置每日检查时间');
-            if (!cfg.owner) cfg.owner = String(await service.kugou.getCurrentUserId());
-          } else cfg.owner = '';
           for (const p of profiles.value) {
             if (savedProfiles.get(p.id) !== JSON.stringify(p)) await service.db.saveLlmProfile({ ...p });
           }
           const updated = await service.db.saveSettings(options(), JSON.parse(savedOptions.value).playlistRules);
           settings.playlistRules = { ...updated.playlistRules };
           service.kugou.updateSettings(updated);
-          service.automation?.configure(updated.automation);
           for (const id of savedProfiles.keys()) {
             if (!profiles.value.some((p) => p.id === id)) await service.db.deleteLlmProfile(id);
           }
@@ -8086,14 +7735,6 @@ function createSettingsPanel(ctx, service) {
               ]),
             ]) : null,
           ]),
-          h('label', { class: 'aips-field' }, [
-            'AI 并发请求数',
-            h('select', {
-              class: 'aips-input', 'aria-label': 'AI 并发请求数', value: String(concurrencyLimit(settings.llmConcurrency)),
-              onChange: (e) => { settings.llmConcurrency = concurrencyLimit(e.target.value); },
-            }, [1, 2, 3, 4].map((n) => h('option', { value: String(n) }, n === 1 ? '1（默认）' : String(n)))),
-            h('span', { class: 'aips-muted aips-text-xs' }, '仅在本机生效。提高并发可加快多批次分类，遇到限流时请调低。'),
-          ]),
           h('div', { class: 'aips-connection-test' }, [
             button(testing.value ? '测试中…' : '测试连接', testConnection),
             testResult.value ? h('span', {
@@ -8126,7 +7767,7 @@ function createSettingsPanel(ctx, service) {
           h('small', { class: 'aips-muted' }, '含分类、复查、重试与连接测试。仅统计接口返回的 Token。'),
         ]) : null,
         settings.classifierMode === 'cloud' ? renderConnection()
-          : hint('自动分类不会调用大模型。读取和同步歌单仍需连接酷狗，已保存的模型方案会保留。'),
+          : hint('本地分类不会调用大模型。读取和同步歌单仍需连接酷狗，已保存的模型方案会保留。'),
       ]);
 
       const renderIgnored = () => {
@@ -8167,7 +7808,6 @@ function createSettingsPanel(ctx, service) {
         const tabs = [
           { id: 'groups', title: '歌单分组', render: renderGroups },
           { id: 'engine', title: '分类引擎', render: renderEngine },
-          { id: 'auto', title: '自动整理', render: () => renderAutomationPanel(ctx, service, settings, hint, !hasChanges.value) },
           { id: 'ignored', title: '忽略清单', render: renderIgnored },
           { id: 'sync', title: '云同步', render: cloud.render },
         ];
@@ -8247,7 +7887,7 @@ async function activate(ctx) {
   ctx.ui.settings.define({
     id: 'settings',
     title: 'AI 分类歌单同步设置',
-    description: '管理歌单分组、分类引擎、自动整理和 WebDAV 云同步',
+    description: '管理歌单分组、大模型方案、忽略清单和 WebDAV 云同步',
     component: SettingsPanel,
   });
 

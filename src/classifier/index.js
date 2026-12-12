@@ -104,7 +104,7 @@ export class ClassificationOrchestrator {
 
     let llmUsedCount = 0;
     await runBatches(toLlm, {
-      size: batchSize, concurrency: settings.llmConcurrency, signal, onProgress,
+      size: batchSize, signal, onProgress,
     }, async (chunk, { batchNo, totalBatches }) => {
       let saved = false;
       try {

@@ -6,6 +6,28 @@ import { DEFAULT_LLM_PROFILE } from '../src/constants.js';
 import { createSettingsPanel } from '../src/ui/SettingsPanel.js';
 import { mount, nodes, text } from './ui-fixture.mjs';
 
+test('设置页仅保留四个选项卡，分类引擎不显示或提交旧并发选项', async () => {
+  let saved;
+  const db = {
+    getSettings: async () => ({ llmConcurrency: 4, automation: { enabled: true } }),
+    getLlmProfiles: async () => [{ ...DEFAULT_LLM_PROFILE }],
+    getKv: async (_, fallback) => fallback, getIgnoredTracks: async () => [],
+    saveSettings: async (settings) => (saved = settings), saveLlmProfile: async () => {},
+  };
+  const service = { db, getPlaylistGroupOptions: async () => [], kugou: { updateSettings() {} } };
+  const toast = { success() {}, danger: () => assert.fail('设置保存失败') };
+  const { render, mounted } = mount((vue) => createSettingsPanel({ vue, toast }, service).setup());
+  await mounted();
+  const tabs = nodes(render()).find((n) => n.props?.class === 'aips-setting-tabs').children;
+  assert.deepEqual(tabs.map(text), ['歌单分组', '分类引擎', '忽略清单', '云同步']);
+  tabs[1].props.onClick();
+  assert.match(text(render()), /测试连接/);
+  assert.doesNotMatch(text(render()), /并发|自动整理/);
+  await nodes(render()).find((n) => n.tag === 'button' && text(n) === '保存设置').props.onClick();
+  assert.equal(saved.classifierMode, 'cloud');
+  assert.ok(!('llmConcurrency' in saved) && !('automation' in saved));
+});
+
 test('手动切换模型地址与切换预设均清除旧密钥，获取模型、测试连接和保存不复用旧凭据', async () => {
   const endpoint = () => 'https://' + randomUUID() + '.invalid/v1';
   const first = endpoint();

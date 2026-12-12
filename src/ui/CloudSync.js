@@ -97,7 +97,6 @@ export function createCloudSync(ctx, service, { button, hint, icon, hasChanges, 
     await refresh();
     if (settings) {
       service.kugou.updateSettings(settings);
-      service.automation?.configure(settings.automation);
       await reload();
     }
     const result = plan.upload ? '配置已加密上传并校验'
