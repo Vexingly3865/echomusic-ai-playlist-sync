@@ -237,3 +237,26 @@ test('精选集、黑胶、重制和重录分别识别，均降低发行年份�
     assert.equal(feature.isRerecordSuspect, true);
   }
 });
+
+test('普通分类和重判无需理由或评分，复查保留建议依据', () => {
+  const item = { ...mkFeat({}), trackKey: 'sample' };
+  const ordinary = buildClassificationMessages({ items: [item], profiles: PROFILES })[0].content;
+  const audit = buildClassificationMessages({ items: [{ ...item, audit: true }], profiles: PROFILES })[0].content;
+  assert.doesNotMatch(ordinary, /"reason"|"confidence"|理由/);
+  assert.match(ordinary, /needsReview/);
+  assert.match(audit, /"reason"/);
+  assert.doesNotMatch(audit, /"confidence"/);
+});
+
+test('原版、翻唱版和现场版的同曲历史不交叉示范，普通括号仍为曲名的一部分', () => {
+  const model = new LocalPlaylistModel();
+  const feature = (name, id) => mkFeat({ name: '示例歌手 - ' + name, mixsongid: id, hash: 'T' + id }).feature;
+  const original = feature('春日', 1);
+  const cover = feature('春日（翻唱版）', 2);
+  const live = feature('春日 (Live)', 3);
+  const acoustic = feature('春日【现场版】', 4);
+  assert.equal(cover.baseTitle, original.baseTitle);
+  assert.notEqual(feature('春日（下）', 5).baseTitle, original.baseTitle);
+  model.fit([original, cover, live].map((f) => ({ feature: f, listIds: ['1'] })), PROFILES);
+  assert.deepEqual(model.retrieveSimilarSamples(acoustic).map((r) => r.sample.feature.trackKey), [live.trackKey]);
+});

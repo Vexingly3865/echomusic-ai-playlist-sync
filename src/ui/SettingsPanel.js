@@ -1,5 +1,5 @@
 import { DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, PLAYLIST_GROUPS } from '../constants.js';
-import { concurrencyLimit } from '../classifier/batches.js';
+import { concurrencyLimit, usageLabel } from '../classifier/batches.js';
 import { splitArtistAndTitle } from '../classifier/features.js';
 import { createCloudSync } from './CloudSync.js';
 
@@ -79,6 +79,11 @@ export function createSettingsPanel(ctx, service) {
       const showApiKey = ref(false);
       const testing = ref(false);
       const testResult = ref(null);
+      const totals = ref(null);
+      const refreshUsage = async () => {
+        try { totals.value = await service.db.getUsage?.(); }
+        catch { totals.value = null; }
+      };
       const fetchingModels = ref(false);
       const remoteModels = ref([]);
       const modelFilter = ref('');
@@ -112,6 +117,7 @@ export function createSettingsPanel(ctx, service) {
           if (!profiles.value.length) profiles.value = [{ ...DEFAULT_LLM_PROFILE }];
           await selectProfile(active.value?.id || profiles.value[0].id);
           ignoredTracks.value = await service.db.getIgnoredTracks();
+          await refreshUsage();
           playlists.value = await service.getPlaylistGroupOptions();
           if (tab.value === 'groups' && !playlists.value.length && settings.classifierMode === 'cloud') tab.value = 'engine';
           markSaved();
@@ -221,6 +227,7 @@ export function createSettingsPanel(ctx, service) {
           testResult.value = { ok: false, text: err?.message || String(err) };
         } finally {
           testing.value = false;
+          await refreshUsage();
         }
       };
 
@@ -416,6 +423,12 @@ export function createSettingsPanel(ctx, service) {
             h('span', { class: 'aips-mode-desc' }, mode.desc),
           ]);
         })),
+        totals.value ? h('div', { class: 'aips-usage' }, [
+          h('strong', null, '本机模型用量'),
+          ...[['today', '今日'], ['month', '本月']].map(([key, label]) =>
+            h('span', null, label + '　' + (usageLabel(totals.value[key]) || '暂无请求'))),
+          h('small', { class: 'aips-muted' }, '含分类、复查、重试与连接测试。仅统计接口返回的 Token。'),
+        ]) : null,
         settings.classifierMode === 'cloud' ? renderConnection()
           : hint('自动分类不会调用大模型。读取和同步歌单仍需连接酷狗，已保存的模型方案会保留。'),
       ]);
@@ -477,6 +490,7 @@ export function createSettingsPanel(ctx, service) {
                 onClick: () => {
                   if (tab.value === 'sync' && t.id !== 'sync') cloud.resetPreview();
                   tab.value = t.id;
+                  if (t.id === 'engine') refreshUsage();
                   showApiKey.value = false;
                 },
               }, t.title)

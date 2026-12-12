@@ -59,7 +59,9 @@ export function buildClassificationMessages({
     '',
     '## 输出格式（严格 JSON，禁止输出多余解释文字）',
     '返回 JSON 对象：',
-    '{"results":[{"id":"曲目id","playlists":["歌单名1","歌单名2"],"confidence":0.88,"reason":"简短中文理由(<=40字)","needsReview":false}]}',
+    items[0]?.audit
+      ? '{"results":[{"id":"曲目id","playlists":["歌单名1","歌单名2"],"reason":"简短中文理由(<=40字)"}]}'
+      : '{"results":[{"id":"曲目id","playlists":["歌单名1","歌单名2"],"needsReview":false}]}',
   ].join('\n');
 
   // 严格脱敏：仅包含公开曲目元数据与相似历史样例
@@ -74,6 +76,7 @@ export function buildClassificationMessages({
       publishDate: f.publishDate || null,
       lang: f.detectedLang,
       versionTags: f.versionTags,
+      arrangement: f.arrangement || undefined,
       rerecordSuspect: Boolean(f.isRerecordSuspect),
       gameHint: Boolean(f.isGameAlbumHint),
       albumIntro: f.albumIntro ? f.albumIntro.slice(0, 180) : '',

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { concurrencyLimit, runBatches, usageMeter, usageLabel, recordTokens } from '../src/classifier/batches.js';
+import { BatchLimitError, outputBatchLimit, concurrencyLimit, runBatches, usageMeter, usageLabel, recordTokens } from '../src/classifier/batches.js';
 import { LlmClient } from '../src/classifier/llmClient.js';
 import { DEFAULT_LLM_PROFILE } from '../src/constants.js';
 
@@ -46,4 +46,23 @@ test('等待重试时可立即停止，已取消的请求不会进入下一次�
   } } });
   await assert.rejects(client.chatCompletion({ ...DEFAULT_LLM_PROFILE, meter }, [], controller.signal), { name: 'AbortError' });
   assert.equal(meter.calls, 1);
+});
+
+test('按模型预算限制批大小，并发拆分不会遗漏、重复或无休止重试单曲', async () => {
+  assert.equal(outputBatchLimit(18, { maxTokens: 4096 }), 18);
+  assert.equal(outputBatchLimit(18, { maxTokens: 512 }), 5);
+  assert.equal(outputBatchLimit(18, { maxTokens: 512 }, true), 3);
+  const songs = Array.from({ length: 37 }, (_, i) => i);
+  const done = [];
+  await runBatches(songs, { size: 9, concurrency: 3 }, async (batch) => {
+    if (batch.length > 3) throw new BatchLimitError();
+    done.push(...batch);
+  });
+  assert.deepEqual(done.sort((a, b) => a - b), songs);
+  let attempts = 0;
+  await assert.rejects(runBatches([1], { size: 7 }, async () => {
+    attempts++;
+    throw new BatchLimitError();
+  }), BatchLimitError);
+  assert.equal(attempts, 1);
 });

@@ -1022,6 +1022,17 @@
   padding-top: 8px;
 }
 
+.aips-usage {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--aips-border);
+  border-radius: 10px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
 .aips-hero-card {
   text-align: center;
   padding: 40px 28px;

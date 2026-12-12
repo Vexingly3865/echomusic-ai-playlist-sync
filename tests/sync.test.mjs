@@ -1247,3 +1247,41 @@ test('草稿不会覆盖变化后的归属、红心状态或分组，过期自�
   await service.db.pruneExpiredCaches(Date.now() + 2 * 86400000);
   assert.equal(await service.drafts.read(snap.userId), null);
 });
+
+test('输出截断或上下文超限时缩小批次，写入实际用量，正常漏答不重试', async (t) => {
+  const { service, ctx } = await batchFixture(t);
+  await service.db.saveSettings({ llmBatchSize: 6 });
+  const sizes = [];
+  ctx.net.request = async ({ body }) => {
+    const rows = JSON.parse(JSON.parse(body).messages[1].content.split('\n').at(-1));
+    sizes.push(rows.length);
+    if (rows.length > 3) return { status: 400, data: { error: { message: 'maximum context length exceeded' } } };
+    const results = sizes.length === 4 ? [] : rows.map(({ id }) => ({ id, playlists: ['2', '3'] }));
+    return { status: 200, data: {
+      choices: [{ finish_reason: rows.length > 2 ? 'length' : 'stop', message: { content: JSON.stringify({ results }) } }],
+      usage: { total_tokens: 31 },
+    } };
+  };
+  const snap = await service.scanAndPreview();
+  assert.deepEqual(sizes, [6, 3, 1, 1, 1, 1, 1, 1]);
+  assert.equal(snap.llmUsedCount, 5);
+  assert.equal(snap.warnings.length, 0);
+  assert.deepEqual(snap.usage, { calls: 8, tokens: 217, reported: 7 });
+  assert.deepEqual((await service.db.getUsage()).today, snap.usage);
+  const rerun = await service.scanAndPreview();
+  assert.equal(rerun.cachedPredictionCount, 5);
+  assert.equal(sizes.length, 9);
+});
+
+test('本机按自然日和月累计模型请求，未返回用量与零 Token 分开记录', async (t) => {
+  const { service } = await fixture(t);
+  const { db } = service;
+  const today = new Date(2020, 1, 4, 0, 1);
+  const yesterday = new Date(2020, 1, 3, 23, 59);
+  await db.recordUsage({ tokens: 50, reported: 1 }, new Date(2020, 0, 31));
+  await db.recordUsage({ tokens: 3, reported: 1 }, yesterday);
+  await Promise.all([0, 1, 2].map((n) => db.recordUsage({ tokens: n, reported: n === 0 ? 0 : 1 }, today)));
+  const stats = await db.getUsage(today);
+  assert.deepEqual(stats.today, { calls: 3, reported: 2, tokens: 3 });
+  assert.deepEqual(stats.month, { calls: 4, reported: 3, tokens: 6 });
+});

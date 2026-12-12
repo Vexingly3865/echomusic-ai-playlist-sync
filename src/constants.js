@@ -86,18 +86,18 @@ export const VERSION_LABELS = {
 };
 
 export const VERSION_PATTERNS = [
-  { tag: 'live', re: /\b(?:live|concert|unplugged|现场|演唱会|音乐会|首唱)\b|现场版|演唱会版|live版/i },
+  { tag: 'live', re: /\b(?:live|concert|unplugged)\b|现场版?|演唱会|音乐会|首唱|現場|演唱會|live版/i },
   { tag: 'piano', re: /钢琴(?:现场|独奏|弹唱|伴奏)?版|piano\s*(?:ver|version|arr|live)|纯钢琴/i },
   { tag: 'ambient', re: /氛围版|ambient|chill|lofi|lo-fi|轻音乐|助眠/i },
   { tag: 'opera', re: /戏腔版|戏腔|京剧|昆曲/i },
-  { tag: 'remix', re: /\b(?:remix|dj|club|mix|edit|mashup|电音版|混音)\b/i },
+  { tag: 'remix', re: /\b(?:remix|dj|club|mix|edit|mashup)\b|电音版|混音|混音版|重混|DJ版/i },
   { tag: 'rerecord', re: /重录|重錄|重唱|苏打绿版|taylor.?s\s*version|re[- ]?record(?:ed|ing)?\b/i },
   { tag: 'remaster', re: /重制|重製|remaster(?:ed)?/i },
   { tag: 'collection', re: /精选|精選|合辑|合輯/i },
   { tag: 'vinyl', re: /黑胶|黑膠|\bvinyl\b/i },
   { tag: 'alternate', re: /新版|经典版|經典版|202\d版|·202\d/i },
   { tag: 'instrumental', re: /纯音乐|純音樂|伴奏|instrumental|orchestral|管弦乐/i },
-  { tag: 'cover', re: /翻唱|翻自|cover\b/i },
+  { tag: 'cover', re: /翻唱|翻自|\bcover\b/i },
 ];
 
 export const GAME_ALBUM_KEYWORDS =

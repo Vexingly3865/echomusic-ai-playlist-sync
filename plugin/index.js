@@ -102,18 +102,18 @@ const VERSION_LABELS = {
 };
 
 const VERSION_PATTERNS = [
-  { tag: 'live', re: /\b(?:live|concert|unplugged|现场|演唱会|音乐会|首唱)\b|现场版|演唱会版|live版/i },
+  { tag: 'live', re: /\b(?:live|concert|unplugged)\b|现场版?|演唱会|音乐会|首唱|現場|演唱會|live版/i },
   { tag: 'piano', re: /钢琴(?:现场|独奏|弹唱|伴奏)?版|piano\s*(?:ver|version|arr|live)|纯钢琴/i },
   { tag: 'ambient', re: /氛围版|ambient|chill|lofi|lo-fi|轻音乐|助眠/i },
   { tag: 'opera', re: /戏腔版|戏腔|京剧|昆曲/i },
-  { tag: 'remix', re: /\b(?:remix|dj|club|mix|edit|mashup|电音版|混音)\b/i },
+  { tag: 'remix', re: /\b(?:remix|dj|club|mix|edit|mashup)\b|电音版|混音|混音版|重混|DJ版/i },
   { tag: 'rerecord', re: /重录|重錄|重唱|苏打绿版|taylor.?s\s*version|re[- ]?record(?:ed|ing)?\b/i },
   { tag: 'remaster', re: /重制|重製|remaster(?:ed)?/i },
   { tag: 'collection', re: /精选|精選|合辑|合輯/i },
   { tag: 'vinyl', re: /黑胶|黑膠|\bvinyl\b/i },
   { tag: 'alternate', re: /新版|经典版|經典版|202\d版|·202\d/i },
   { tag: 'instrumental', re: /纯音乐|純音樂|伴奏|instrumental|orchestral|管弦乐/i },
-  { tag: 'cover', re: /翻唱|翻自|cover\b/i },
+  { tag: 'cover', re: /翻唱|翻自|\bcover\b/i },
 ];
 
 const GAME_ALBUM_KEYWORDS =
@@ -151,29 +151,51 @@ function concurrencyLimit(value) {
   return Math.min(4, Math.max(1, Math.floor(Number(value)) || 1));
 }
 
+function outputBatchLimit(size, profile, audit = false) {
+  // 预留 JSON 外层和曲目 ID，复查还需要理由。实际的输出上限由模型响应校正。
+  const tokens = Number(profile?.maxTokens) || 4096;
+  return Math.max(1, Math.min(Math.floor(Number(size)) || 18, Math.floor((tokens - 32) / (audit ? 160 : 96))));
+}
+
+class BatchLimitError extends Error {
+  constructor() { super('单批内容超出模型限制，请检查模型上下文或输出上限'); }
+}
+
 async function runBatches(items, { size, concurrency, signal, onProgress }, processBatch) {
-  const limit = Math.max(1, Math.floor(Number(size)) || 18);
-  const totalBatches = Math.ceil(items.length / limit);
+  let limit = Math.max(1, Math.floor(Number(size)) || 18);
   let next = 0;
+  let started = 0;
   let completed = 0;
   let failure;
+  const retry = [];
   const worker = async () => {
-    while (!failure && next < totalBatches) {
-      const index = next++;
-      const batch = items.slice(index * limit, (index + 1) * limit);
-      const progress = { stage: 'llm', done: completed, total: items.length, batchNo: index + 1, totalBatches };
+    while (!failure && (retry.length || next < items.length)) {
+      const start = retry.pop();
+      const batch = start ? start.splice(0, limit) : items.slice(next, next + limit);
+      if (!start) next += batch.length;
+      else if (start.length) retry.push(start);
+      const batchNo = ++started;
+      const totalBatches = started + Math.ceil((items.length - next) / limit) +
+        retry.reduce((n, rows) => n + Math.ceil(rows.length / limit), 0);
+      const progress = { stage: 'llm', done: completed, total: items.length, batchNo, totalBatches };
       try {
         onProgress?.(progress);
         if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
         await processBatch(batch, progress);
         completed += batch.length;
       } catch (err) {
+        if (err instanceof BatchLimitError && batch.length > 1 && !signal?.aborted) {
+          limit = Math.min(limit, Math.floor(batch.length / 2));
+          retry.push(batch);
+          continue;
+        }
         failure ||= err || new Error('模型请求失败');
       }
     }
   };
-  // 等待已经在途的请求收尾，避免停止后回包修改下一次预览。
-  await Promise.all(Array.from({ length: Math.min(concurrencyLimit(concurrency), totalBatches) }, worker));
+  // 等待在途请求收尾；重试仍占用同一个并发名额。
+  const workers = Math.min(concurrencyLimit(concurrency), Math.ceil(items.length / limit));
+  await Promise.all(Array.from({ length: workers }, worker));
   if (failure) throw failure;
 }
 
@@ -200,10 +222,12 @@ function usageLabel(meter) {
 }
 
 __exports.concurrencyLimit = concurrencyLimit;
+__exports.outputBatchLimit = outputBatchLimit;
 __exports.runBatches = runBatches;
 __exports.usageMeter = usageMeter;
 __exports.recordTokens = recordTokens;
 __exports.usageLabel = usageLabel;
+__exports.BatchLimitError = BatchLimitError;
 
 });
 
@@ -498,7 +522,9 @@ function buildClassificationMessages({
     '',
     '## 输出格式（严格 JSON，禁止输出多余解释文字）',
     '返回 JSON 对象：',
-    '{"results":[{"id":"曲目id","playlists":["歌单名1","歌单名2"],"confidence":0.88,"reason":"简短中文理由(<=40字)","needsReview":false}]}',
+    items[0]?.audit
+      ? '{"results":[{"id":"曲目id","playlists":["歌单名1","歌单名2"],"reason":"简短中文理由(<=40字)"}]}'
+      : '{"results":[{"id":"曲目id","playlists":["歌单名1","歌单名2"],"needsReview":false}]}',
   ].join('\n');
 
   // 严格脱敏：仅包含公开曲目元数据与相似历史样例
@@ -513,6 +539,7 @@ function buildClassificationMessages({
       publishDate: f.publishDate || null,
       lang: f.detectedLang,
       versionTags: f.versionTags,
+      arrangement: f.arrangement || undefined,
       rerecordSuspect: Boolean(f.isRerecordSuspect),
       gameHint: Boolean(f.isGameAlbumHint),
       albumIntro: f.albumIntro ? f.albumIntro.slice(0, 180) : '',
@@ -739,7 +766,19 @@ function descriptionsOnly(rules) {
   return result;
 }
 
+function localDay(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate());
+}
+
 const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS model_usage (
+  day TEXT PRIMARY KEY,
+  calls INTEGER NOT NULL,
+  tokens INTEGER NOT NULL,
+  reported INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS kv_store (
   key TEXT PRIMARY KEY,
   value_json TEXT NOT NULL,
@@ -942,6 +981,32 @@ class PluginDatabase {
     const { sql, params } = this._kvStatement(key, value);
     const res = await this.db.run(sql, params);
     if (!res?.ok) throw new Error(res?.error || `保存配置 ${key} 失败`);
+  }
+
+  async recordUsage({ tokens, reported }, date = new Date()) {
+    await this._ensureOpen();
+    const result = await this.db.run(
+      `INSERT INTO model_usage (day, calls, tokens, reported) VALUES (?, 1, ?, ?)
+       ON CONFLICT(day) DO UPDATE SET calls = calls + 1, tokens = tokens + excluded.tokens,
+       reported = reported + excluded.reported`, [localDay(date), tokens, reported]);
+    if (!result?.ok) throw new Error('模型用量保存失败');
+  }
+
+  async getUsage(date = new Date()) {
+    await this._ensureOpen();
+    const day = localDay(date);
+    const result = await this.db.all('SELECT day, calls, tokens, reported FROM model_usage WHERE day BETWEEN ? AND ?',
+      [day.slice(0, 7) + '-01', day], { limit: 31 });
+    if (!result?.ok) throw new Error('模型用量读取失败');
+    const today = { calls: 0, tokens: 0, reported: 0 };
+    const month = { ...today };
+    for (const row of result.rows) {
+      for (const name of Object.keys(month)) {
+        month[name] += row[name];
+        if (row.day === day) today[name] = row[name];
+      }
+    }
+    return { today, month };
   }
 
   async pruneExpiredCaches(now = Date.now()) {
@@ -2380,6 +2445,18 @@ function detectVersionTags(fullName, albumName = '') {
   return tags;
 }
 
+// 仅剥离明确的版本后缀，保留歌名本身的括号。只用于比较样例，不用于合并、增删曲目。
+function songVersion(title, tags) {
+  const base = title.normalize('NFKC').toLowerCase()
+    .replace(/[(【\[]([^()【】\[\]]+)[)】\]]/g, (part, inner) => detectVersionTags(inner).length ? '' : part)
+    .replace(/\s*[-·]\s*(?:live|remix|cover|现场版|翻唱版|钢琴版|混音版)$/i, '')
+    .replace(/\s+/g, '').trim();
+  const arrangement = tags.filter((tag) =>
+    ['live', 'piano', 'ambient', 'opera', 'remix', 'instrumental', 'cover', 'rerecord'].includes(tag)
+  ).sort().join('+');
+  return { baseTitle: base, arrangement };
+}
+
 function detectLanguageCalibrated(track, titleText = '', lyricText = '') {
   const raw = String(track.language || '').trim();
   const text = `${titleText} ${lyricText || ''}`;
@@ -2446,14 +2523,14 @@ function extractTrackFeature(track, albumCacheMap = new Map(), cachedFeature = n
   const { artistText, title, singers } = splitArtistAndTitle(track.name, track.singers);
   const albumInfo = albumCacheMap.get(String(track.albumId || '')) || null;
   const albumIntro = albumInfo?.intro || '';
-  const versionTags = detectVersionTags(track.name, track.albumName);
+  const versionTags = detectVersionTags(title, track.albumName);
   const publishYear = extractPublishYear(track.publishDate);
   const isRerecordSuspect =
     versionTags.some((tag) => ['rerecord', 'remaster', 'collection', 'vinyl', 'alternate'].includes(tag)) ||
     (versionTags.includes('live') && publishYear >= 2015) ||
     /精选|精選|经典|經典|合辑|合輯|演唱会|演唱會/.test(track.albumName || '');
   const isVersionSensitive = versionTags.some((t) =>
-    ['live', 'piano', 'ambient', 'opera', 'remix', 'instrumental'].includes(t)
+    ['live', 'piano', 'ambient', 'opera', 'remix', 'instrumental', 'cover'].includes(t)
   );
   const isGameAlbumHint = GAME_ALBUM_KEYWORDS.test(`${track.name} ${track.albumName} ${albumIntro}`);
   const lyricSummary = cachedFeature?.lyricSummary || '';
@@ -2472,6 +2549,7 @@ function extractTrackFeature(track, albumCacheMap = new Map(), cachedFeature = n
     audioId: track.audioId || '',
     name: track.name,
     title,
+    ...songVersion(title, versionTags),
     artistText,
     singers,
     albumId: track.albumId || '',
@@ -2498,6 +2576,7 @@ function extractTrackFeature(track, albumCacheMap = new Map(), cachedFeature = n
 __exports.cleanFileExtension = cleanFileExtension;
 __exports.splitArtistAndTitle = splitArtistAndTitle;
 __exports.detectVersionTags = detectVersionTags;
+__exports.songVersion = songVersion;
 __exports.detectLanguageCalibrated = detectLanguageCalibrated;
 __exports.tokenizeText = tokenizeText;
 __exports.extractPublishYear = extractPublishYear;
@@ -2696,6 +2775,9 @@ class LocalPlaylistModel {
 
     for (const sample of this.samples) {
       if (excludeTrackKey && sample.feature.trackKey === excludeTrackKey) continue;
+      // 同名歌的现场版、翻唱、重录等不同编曲不能直接当作本版本的示范。
+      if (feature.baseTitle && feature.baseTitle === sample.feature.baseTitle &&
+          feature.arrangement !== sample.feature.arrangement) continue;
       let sim = 0;
 
       // 同歌手强加权
@@ -2953,7 +3035,7 @@ function buildTrainingDataset(likedTracks, aiPlaylists, featureMap, feedbackEntr
 
   for (const pl of aiPlaylists || []) {
     for (const t of pl.tracks || []) {
-      const canonical =
+      const canonical = trackObjMap.has(t.trackKey) ? t.trackKey :
         getTrackMatchKeys(t)
           .map((mk) => matchKeyToCanonical.get(mk))
           .find(Boolean) || t.trackKey;
@@ -2993,7 +3075,7 @@ __exports.LocalPlaylistModel = LocalPlaylistModel;
 
 __define("./classifier/llmClient.js", (__require, __exports) => {
 const { buildClassificationMessages, buildDescriptionMessages, parseLlmClassificationJson, parsePlaylistDescriptions } = __require("./classifier/promptBuilder.js");
-const { recordTokens } = __require("./classifier/batches.js");
+const { BatchLimitError, recordTokens, usageMeter } = __require("./classifier/batches.js");
 const { sleepAbortable } = __require("./kugou/client.js");
 
 function normalizeBaseUrl(baseUrl) {
@@ -3049,8 +3131,9 @@ function parseModelsResponse(rawText) {
 }
 
 class LlmClient {
-  constructor(ctx) {
+  constructor(ctx, onUsage = null) {
     this.ctx = ctx;
+    this.onUsage = onUsage;
   }
 
   async _requestText({ url, method = 'GET', headers = {}, body = undefined, timeoutMs = 60000, signal }) {
@@ -3188,6 +3271,8 @@ class LlmClient {
     let lastError = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
+      const request = usageMeter();
+      request.calls = 1;
       try {
         if (profile.meter) profile.meter.calls++;
         const res = await this._postJson(url, headers, payload, Number(profile.timeoutMs || 60000), signal);
@@ -3201,6 +3286,10 @@ class LlmClient {
             if (res.text) errMsg += `: ${res.text.slice(0, 160)}`;
           }
 
+          if (res.status === 413 || ([400, 422].includes(res.status) &&
+              /context[_ ]length|context window|input (?:is )?too (?:long|large)|prompt (?:is )?too long|上下文.*(?:过长|超)|输入.*过长/i.test(errMsg))) {
+            throw new BatchLimitError();
+          }
           // 参数自适应兼容：部分新模型不支持 max_tokens 或非默认 temperature，自动调整参数重试
           if (res.status === 400) {
             let adapted = false;
@@ -3227,7 +3316,9 @@ class LlmClient {
         }
 
         const data = JSON.parse(res.text);
+        recordTokens(request, data?.usage);
         recordTokens(profile.meter, data?.usage);
+        if (['length', 'max_tokens'].includes(data?.choices?.[0]?.finish_reason)) throw new BatchLimitError();
         const content = data?.choices?.[0]?.message?.content;
         if (typeof content !== 'string' || !content.trim()) {
           throw new Error('大模型响应中缺少 message.content');
@@ -3240,9 +3331,13 @@ class LlmClient {
       } catch (err) {
         if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
         if (err?.name === 'AbortError') throw err;
+        if (err instanceof BatchLimitError) throw err;
         lastError = err;
         if (/大模型接口返回错误/.test(String(err?.message || ''))) throw err;
         if (attempt + 1 < maxAttempts) await sleepAbortable(400 * 2 ** attempt, signal);
+      } finally {
+        // 统计失败不能触发模型重试。仅写入数字，不记录请求内容或方案资料。
+        try { await this.onUsage?.(request); } catch { /* 本机统计不可用 */ }
       }
     }
     throw lastError || new Error('大模型调用失败');
@@ -3296,7 +3391,7 @@ __exports.LlmClient = LlmClient;
 
 __define("./classifier/index.js", (__require, __exports) => {
 const { enforcePlaylistConstraints } = __require("./classifier/rules.js");
-const { runBatches } = __require("./classifier/batches.js");
+const { BatchLimitError, outputBatchLimit, runBatches } = __require("./classifier/batches.js");
 const { LlmClient } = __require("./classifier/llmClient.js");
 
 // 用人工选择替换对应维度。只有缺失的维度交给模型补齐。
@@ -3333,7 +3428,7 @@ class ClassificationOrchestrator {
   }) {
     const enabledProfiles = (profiles || []).filter((p) => p.enabled !== false);
     const profileById = new Map(enabledProfiles.map((p) => [String(p.listId), p]));
-    const batchSize = Math.max(1, Number(settings.llmBatchSize || 18));
+    const batchSize = outputBatchLimit(settings.llmBatchSize, llmProfile);
 
     // 第一步：全量跑 Tier 1 本地预测 + 检索 Few-shot 相似历史样例（毫秒级）
     const predictions = entries.map((entry) => {
@@ -3428,7 +3523,7 @@ class ClassificationOrchestrator {
           }
         }
       } catch (err) {
-        if (err?.name === 'AbortError') throw err;
+        if (err?.name === 'AbortError' || (err instanceof BatchLimitError && chunk.length > 1)) throw err;
         const message = String(err?.message || '请求未成功');
         warnings.push(`第 ${batchNo}/${totalBatches} 批模型请求失败（${message}），已使用本地推荐并标为待确认。`);
         for (const item of chunk) {
@@ -4815,7 +4910,7 @@ __exports.ConfigSync = ConfigSync;
 
 __define("./service.js", (__require, __exports) => {
 const { DEFAULT_LLM_PROFILE } = __require("./constants.js");
-const { runBatches, usageMeter } = __require("./classifier/batches.js");
+const { outputBatchLimit, runBatches, usageMeter } = __require("./classifier/batches.js");
 const { PreviewDrafts } = __require("./storage/drafts.js");
 const { ScanCache } = __require("./storage/scanCache.js");
 const { PluginDatabase } = __require("./storage/db.js");
@@ -4838,7 +4933,7 @@ class AiPlaylistSyncService {
     this.drafts = new PreviewDrafts(this.db);
     this.configSync = new ConfigSync(ctx, this.db);
     this.kugou = new KugouClient(ctx);
-    this.llmClient = new LlmClient(ctx);
+    this.llmClient = new LlmClient(ctx, (usage) => this.db.recordUsage(usage));
     this.localModel = new LocalPlaylistModel();
     this.orchestrator = new ClassificationOrchestrator(ctx, this.localModel, this.llmClient);
     this.lastSnapshot = null; // 缓存最近一次只读扫描快照，供盲测/工具箱/重判复用
@@ -5173,7 +5268,7 @@ class AiPlaylistSyncService {
       await this.completeDescriptions(settings, snap.profiles, llmProfile, null, signal);
       snap.ruleVersion = JSON.stringify(settings.playlistRules || {});
 
-      const limit = Math.max(1, Math.floor(Number(settings.llmBatchSize)) || 18);
+      const limit = outputBatchLimit(settings.llmBatchSize, llmProfile);
       const updated = new Set();
       let stopped = false;
       let failure = '';
@@ -5434,7 +5529,7 @@ class AiPlaylistSyncService {
       let stopped = false;
       try {
         await runBatches(pending, {
-          size: settings.llmBatchSize, concurrency: settings.llmConcurrency, signal,
+          size: outputBatchLimit(settings.llmBatchSize, llmProfile, true), concurrency: settings.llmConcurrency, signal,
           onProgress: ({ done }) => onProgress?.(cachedCount + done, chosen.length),
         }, async (batch) => {
           const { results } = await this.llmClient.classifyBatch(llmProfile, batch, health.profiles, signal);
@@ -7262,7 +7357,7 @@ __exports.createCloudSync = createCloudSync;
 
 __define("./ui/SettingsPanel.js", (__require, __exports) => {
 const { DEFAULT_LLM_PROFILE, DEFAULT_SETTINGS, PLAYLIST_GROUPS } = __require("./constants.js");
-const { concurrencyLimit } = __require("./classifier/batches.js");
+const { concurrencyLimit, usageLabel } = __require("./classifier/batches.js");
 const { splitArtistAndTitle } = __require("./classifier/features.js");
 const { createCloudSync } = __require("./ui/CloudSync.js");
 
@@ -7342,6 +7437,11 @@ function createSettingsPanel(ctx, service) {
       const showApiKey = ref(false);
       const testing = ref(false);
       const testResult = ref(null);
+      const totals = ref(null);
+      const refreshUsage = async () => {
+        try { totals.value = await service.db.getUsage?.(); }
+        catch { totals.value = null; }
+      };
       const fetchingModels = ref(false);
       const remoteModels = ref([]);
       const modelFilter = ref('');
@@ -7375,6 +7475,7 @@ function createSettingsPanel(ctx, service) {
           if (!profiles.value.length) profiles.value = [{ ...DEFAULT_LLM_PROFILE }];
           await selectProfile(active.value?.id || profiles.value[0].id);
           ignoredTracks.value = await service.db.getIgnoredTracks();
+          await refreshUsage();
           playlists.value = await service.getPlaylistGroupOptions();
           if (tab.value === 'groups' && !playlists.value.length && settings.classifierMode === 'cloud') tab.value = 'engine';
           markSaved();
@@ -7484,6 +7585,7 @@ function createSettingsPanel(ctx, service) {
           testResult.value = { ok: false, text: err?.message || String(err) };
         } finally {
           testing.value = false;
+          await refreshUsage();
         }
       };
 
@@ -7679,6 +7781,12 @@ function createSettingsPanel(ctx, service) {
             h('span', { class: 'aips-mode-desc' }, mode.desc),
           ]);
         })),
+        totals.value ? h('div', { class: 'aips-usage' }, [
+          h('strong', null, '本机模型用量'),
+          ...[['today', '今日'], ['month', '本月']].map(([key, label]) =>
+            h('span', null, label + '　' + (usageLabel(totals.value[key]) || '暂无请求'))),
+          h('small', { class: 'aips-muted' }, '含分类、复查、重试与连接测试。仅统计接口返回的 Token。'),
+        ]) : null,
         settings.classifierMode === 'cloud' ? renderConnection()
           : hint('自动分类不会调用大模型。读取和同步歌单仍需连接酷狗，已保存的模型方案会保留。'),
       ]);
@@ -7740,6 +7848,7 @@ function createSettingsPanel(ctx, service) {
                 onClick: () => {
                   if (tab.value === 'sync' && t.id !== 'sync') cloud.resetPreview();
                   tab.value = t.id;
+                  if (t.id === 'engine') refreshUsage();
                   showApiKey.value = false;
                 },
               }, t.title)

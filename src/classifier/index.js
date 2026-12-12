@@ -1,5 +1,5 @@
 import { enforcePlaylistConstraints } from './rules.js';
-import { runBatches } from './batches.js';
+import { BatchLimitError, outputBatchLimit, runBatches } from './batches.js';
 import { LlmClient } from './llmClient.js';
 
 // 用人工选择替换对应维度。只有缺失的维度交给模型补齐。
@@ -36,7 +36,7 @@ export class ClassificationOrchestrator {
   }) {
     const enabledProfiles = (profiles || []).filter((p) => p.enabled !== false);
     const profileById = new Map(enabledProfiles.map((p) => [String(p.listId), p]));
-    const batchSize = Math.max(1, Number(settings.llmBatchSize || 18));
+    const batchSize = outputBatchLimit(settings.llmBatchSize, llmProfile);
 
     // 第一步：全量跑 Tier 1 本地预测 + 检索 Few-shot 相似历史样例（毫秒级）
     const predictions = entries.map((entry) => {
@@ -131,7 +131,7 @@ export class ClassificationOrchestrator {
           }
         }
       } catch (err) {
-        if (err?.name === 'AbortError') throw err;
+        if (err?.name === 'AbortError' || (err instanceof BatchLimitError && chunk.length > 1)) throw err;
         const message = String(err?.message || '请求未成功');
         warnings.push(`第 ${batchNo}/${totalBatches} 批模型请求失败（${message}），已使用本地推荐并标为待确认。`);
         for (const item of chunk) {

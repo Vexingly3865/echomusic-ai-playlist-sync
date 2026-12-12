@@ -1,5 +1,5 @@
 import { buildClassificationMessages, buildDescriptionMessages, parseLlmClassificationJson, parsePlaylistDescriptions } from './promptBuilder.js';
-import { recordTokens } from './batches.js';
+import { BatchLimitError, recordTokens, usageMeter } from './batches.js';
 import { sleepAbortable } from '../kugou/client.js';
 
 function normalizeBaseUrl(baseUrl) {
@@ -55,8 +55,9 @@ export function parseModelsResponse(rawText) {
 }
 
 export class LlmClient {
-  constructor(ctx) {
+  constructor(ctx, onUsage = null) {
     this.ctx = ctx;
+    this.onUsage = onUsage;
   }
 
   async _requestText({ url, method = 'GET', headers = {}, body = undefined, timeoutMs = 60000, signal }) {
@@ -194,6 +195,8 @@ export class LlmClient {
     let lastError = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
+      const request = usageMeter();
+      request.calls = 1;
       try {
         if (profile.meter) profile.meter.calls++;
         const res = await this._postJson(url, headers, payload, Number(profile.timeoutMs || 60000), signal);
@@ -207,6 +210,10 @@ export class LlmClient {
             if (res.text) errMsg += `: ${res.text.slice(0, 160)}`;
           }
 
+          if (res.status === 413 || ([400, 422].includes(res.status) &&
+              /context[_ ]length|context window|input (?:is )?too (?:long|large)|prompt (?:is )?too long|上下文.*(?:过长|超)|输入.*过长/i.test(errMsg))) {
+            throw new BatchLimitError();
+          }
           // 参数自适应兼容：部分新模型不支持 max_tokens 或非默认 temperature，自动调整参数重试
           if (res.status === 400) {
             let adapted = false;
@@ -233,7 +240,9 @@ export class LlmClient {
         }
 
         const data = JSON.parse(res.text);
+        recordTokens(request, data?.usage);
         recordTokens(profile.meter, data?.usage);
+        if (['length', 'max_tokens'].includes(data?.choices?.[0]?.finish_reason)) throw new BatchLimitError();
         const content = data?.choices?.[0]?.message?.content;
         if (typeof content !== 'string' || !content.trim()) {
           throw new Error('大模型响应中缺少 message.content');
@@ -246,9 +255,13 @@ export class LlmClient {
       } catch (err) {
         if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
         if (err?.name === 'AbortError') throw err;
+        if (err instanceof BatchLimitError) throw err;
         lastError = err;
         if (/大模型接口返回错误/.test(String(err?.message || ''))) throw err;
         if (attempt + 1 < maxAttempts) await sleepAbortable(400 * 2 ** attempt, signal);
+      } finally {
+        // 统计失败不能触发模型重试。仅写入数字，不记录请求内容或方案资料。
+        try { await this.onUsage?.(request); } catch { /* 本机统计不可用 */ }
       }
     }
     throw lastError || new Error('大模型调用失败');

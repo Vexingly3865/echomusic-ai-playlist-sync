@@ -35,6 +35,18 @@ export function detectVersionTags(fullName, albumName = '') {
   return tags;
 }
 
+// 仅剥离明确的版本后缀，保留歌名本身的括号。只用于比较样例，不用于合并、增删曲目。
+export function songVersion(title, tags) {
+  const base = title.normalize('NFKC').toLowerCase()
+    .replace(/[(【\[]([^()【】\[\]]+)[)】\]]/g, (part, inner) => detectVersionTags(inner).length ? '' : part)
+    .replace(/\s*[-·]\s*(?:live|remix|cover|现场版|翻唱版|钢琴版|混音版)$/i, '')
+    .replace(/\s+/g, '').trim();
+  const arrangement = tags.filter((tag) =>
+    ['live', 'piano', 'ambient', 'opera', 'remix', 'instrumental', 'cover', 'rerecord'].includes(tag)
+  ).sort().join('+');
+  return { baseTitle: base, arrangement };
+}
+
 export function detectLanguageCalibrated(track, titleText = '', lyricText = '') {
   const raw = String(track.language || '').trim();
   const text = `${titleText} ${lyricText || ''}`;
@@ -101,14 +113,14 @@ export function extractTrackFeature(track, albumCacheMap = new Map(), cachedFeat
   const { artistText, title, singers } = splitArtistAndTitle(track.name, track.singers);
   const albumInfo = albumCacheMap.get(String(track.albumId || '')) || null;
   const albumIntro = albumInfo?.intro || '';
-  const versionTags = detectVersionTags(track.name, track.albumName);
+  const versionTags = detectVersionTags(title, track.albumName);
   const publishYear = extractPublishYear(track.publishDate);
   const isRerecordSuspect =
     versionTags.some((tag) => ['rerecord', 'remaster', 'collection', 'vinyl', 'alternate'].includes(tag)) ||
     (versionTags.includes('live') && publishYear >= 2015) ||
     /精选|精選|经典|經典|合辑|合輯|演唱会|演唱會/.test(track.albumName || '');
   const isVersionSensitive = versionTags.some((t) =>
-    ['live', 'piano', 'ambient', 'opera', 'remix', 'instrumental'].includes(t)
+    ['live', 'piano', 'ambient', 'opera', 'remix', 'instrumental', 'cover'].includes(t)
   );
   const isGameAlbumHint = GAME_ALBUM_KEYWORDS.test(`${track.name} ${track.albumName} ${albumIntro}`);
   const lyricSummary = cachedFeature?.lyricSummary || '';
@@ -127,6 +139,7 @@ export function extractTrackFeature(track, albumCacheMap = new Map(), cachedFeat
     audioId: track.audioId || '',
     name: track.name,
     title,
+    ...songVersion(title, versionTags),
     artistText,
     singers,
     albumId: track.albumId || '',

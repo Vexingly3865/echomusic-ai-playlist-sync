@@ -1,5 +1,5 @@
 import { DEFAULT_LLM_PROFILE } from './constants.js';
-import { runBatches, usageMeter } from './classifier/batches.js';
+import { outputBatchLimit, runBatches, usageMeter } from './classifier/batches.js';
 import { PreviewDrafts } from './storage/drafts.js';
 import { ScanCache } from './storage/scanCache.js';
 import { PluginDatabase } from './storage/db.js';
@@ -22,7 +22,7 @@ export class AiPlaylistSyncService {
     this.drafts = new PreviewDrafts(this.db);
     this.configSync = new ConfigSync(ctx, this.db);
     this.kugou = new KugouClient(ctx);
-    this.llmClient = new LlmClient(ctx);
+    this.llmClient = new LlmClient(ctx, (usage) => this.db.recordUsage(usage));
     this.localModel = new LocalPlaylistModel();
     this.orchestrator = new ClassificationOrchestrator(ctx, this.localModel, this.llmClient);
     this.lastSnapshot = null; // 缓存最近一次只读扫描快照，供盲测/工具箱/重判复用
@@ -357,7 +357,7 @@ export class AiPlaylistSyncService {
       await this.completeDescriptions(settings, snap.profiles, llmProfile, null, signal);
       snap.ruleVersion = JSON.stringify(settings.playlistRules || {});
 
-      const limit = Math.max(1, Math.floor(Number(settings.llmBatchSize)) || 18);
+      const limit = outputBatchLimit(settings.llmBatchSize, llmProfile);
       const updated = new Set();
       let stopped = false;
       let failure = '';
@@ -618,7 +618,7 @@ export class AiPlaylistSyncService {
       let stopped = false;
       try {
         await runBatches(pending, {
-          size: settings.llmBatchSize, concurrency: settings.llmConcurrency, signal,
+          size: outputBatchLimit(settings.llmBatchSize, llmProfile, true), concurrency: settings.llmConcurrency, signal,
           onProgress: ({ done }) => onProgress?.(cachedCount + done, chosen.length),
         }, async (batch) => {
           const { results } = await this.llmClient.classifyBatch(llmProfile, batch, health.profiles, signal);

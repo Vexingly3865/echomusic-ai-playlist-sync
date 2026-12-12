@@ -3,29 +3,51 @@ export function concurrencyLimit(value) {
   return Math.min(4, Math.max(1, Math.floor(Number(value)) || 1));
 }
 
+export function outputBatchLimit(size, profile, audit = false) {
+  // 预留 JSON 外层和曲目 ID，复查还需要理由。实际的输出上限由模型响应校正。
+  const tokens = Number(profile?.maxTokens) || 4096;
+  return Math.max(1, Math.min(Math.floor(Number(size)) || 18, Math.floor((tokens - 32) / (audit ? 160 : 96))));
+}
+
+export class BatchLimitError extends Error {
+  constructor() { super('单批内容超出模型限制，请检查模型上下文或输出上限'); }
+}
+
 export async function runBatches(items, { size, concurrency, signal, onProgress }, processBatch) {
-  const limit = Math.max(1, Math.floor(Number(size)) || 18);
-  const totalBatches = Math.ceil(items.length / limit);
+  let limit = Math.max(1, Math.floor(Number(size)) || 18);
   let next = 0;
+  let started = 0;
   let completed = 0;
   let failure;
+  const retry = [];
   const worker = async () => {
-    while (!failure && next < totalBatches) {
-      const index = next++;
-      const batch = items.slice(index * limit, (index + 1) * limit);
-      const progress = { stage: 'llm', done: completed, total: items.length, batchNo: index + 1, totalBatches };
+    while (!failure && (retry.length || next < items.length)) {
+      const start = retry.pop();
+      const batch = start ? start.splice(0, limit) : items.slice(next, next + limit);
+      if (!start) next += batch.length;
+      else if (start.length) retry.push(start);
+      const batchNo = ++started;
+      const totalBatches = started + Math.ceil((items.length - next) / limit) +
+        retry.reduce((n, rows) => n + Math.ceil(rows.length / limit), 0);
+      const progress = { stage: 'llm', done: completed, total: items.length, batchNo, totalBatches };
       try {
         onProgress?.(progress);
         if (signal?.aborted) throw new DOMException('任务已中止', 'AbortError');
         await processBatch(batch, progress);
         completed += batch.length;
       } catch (err) {
+        if (err instanceof BatchLimitError && batch.length > 1 && !signal?.aborted) {
+          limit = Math.min(limit, Math.floor(batch.length / 2));
+          retry.push(batch);
+          continue;
+        }
         failure ||= err || new Error('模型请求失败');
       }
     }
   };
-  // 等待已经在途的请求收尾，避免停止后回包修改下一次预览。
-  await Promise.all(Array.from({ length: Math.min(concurrencyLimit(concurrency), totalBatches) }, worker));
+  // 等待在途请求收尾；重试仍占用同一个并发名额。
+  const workers = Math.min(concurrencyLimit(concurrency), Math.ceil(items.length / limit));
+  await Promise.all(Array.from({ length: workers }, worker));
   if (failure) throw failure;
 }
 

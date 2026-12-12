@@ -10,7 +10,19 @@ function descriptionsOnly(rules) {
   return result;
 }
 
+function localDay(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate());
+}
+
 const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS model_usage (
+  day TEXT PRIMARY KEY,
+  calls INTEGER NOT NULL,
+  tokens INTEGER NOT NULL,
+  reported INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS kv_store (
   key TEXT PRIMARY KEY,
   value_json TEXT NOT NULL,
@@ -213,6 +225,32 @@ export class PluginDatabase {
     const { sql, params } = this._kvStatement(key, value);
     const res = await this.db.run(sql, params);
     if (!res?.ok) throw new Error(res?.error || `保存配置 ${key} 失败`);
+  }
+
+  async recordUsage({ tokens, reported }, date = new Date()) {
+    await this._ensureOpen();
+    const result = await this.db.run(
+      `INSERT INTO model_usage (day, calls, tokens, reported) VALUES (?, 1, ?, ?)
+       ON CONFLICT(day) DO UPDATE SET calls = calls + 1, tokens = tokens + excluded.tokens,
+       reported = reported + excluded.reported`, [localDay(date), tokens, reported]);
+    if (!result?.ok) throw new Error('模型用量保存失败');
+  }
+
+  async getUsage(date = new Date()) {
+    await this._ensureOpen();
+    const day = localDay(date);
+    const result = await this.db.all('SELECT day, calls, tokens, reported FROM model_usage WHERE day BETWEEN ? AND ?',
+      [day.slice(0, 7) + '-01', day], { limit: 31 });
+    if (!result?.ok) throw new Error('模型用量读取失败');
+    const today = { calls: 0, tokens: 0, reported: 0 };
+    const month = { ...today };
+    for (const row of result.rows) {
+      for (const name of Object.keys(month)) {
+        month[name] += row[name];
+        if (row.day === day) today[name] = row[name];
+      }
+    }
+    return { today, month };
   }
 
   async pruneExpiredCaches(now = Date.now()) {

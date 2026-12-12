@@ -188,6 +188,9 @@ export class LocalPlaylistModel {
 
     for (const sample of this.samples) {
       if (excludeTrackKey && sample.feature.trackKey === excludeTrackKey) continue;
+      // 同名歌的现场版、翻唱、重录等不同编曲不能直接当作本版本的示范。
+      if (feature.baseTitle && feature.baseTitle === sample.feature.baseTitle &&
+          feature.arrangement !== sample.feature.arrangement) continue;
       let sim = 0;
 
       // 同歌手强加权
@@ -445,7 +448,7 @@ export function buildTrainingDataset(likedTracks, aiPlaylists, featureMap, feedb
 
   for (const pl of aiPlaylists || []) {
     for (const t of pl.tracks || []) {
-      const canonical =
+      const canonical = trackObjMap.has(t.trackKey) ? t.trackKey :
         getTrackMatchKeys(t)
           .map((mk) => matchKeyToCanonical.get(mk))
           .find(Boolean) || t.trackKey;
