@@ -160,7 +160,7 @@ export class ClassificationOrchestrator {
     const { results } = await this.llmClient.classifyBatch(llmProfile, items, enabledProfiles, signal);
     const byId = new Map(results.map((r) => [r.id, r]));
 
-    let updated = 0;
+    const updatedKeys = [];
     for (const item of items) {
       const hit = byId.get(item.trackKey);
       if (!hit || hit.playlists.length === 0) continue;
@@ -173,9 +173,9 @@ export class ClassificationOrchestrator {
         item.source = llmProfile.providerType === 'ollama' ? 'local-llm' : 'cloud-llm';
         item.reasons = hit.reason ? [hit.reason] : ['大模型重新判定'];
         item.needsReview = hit.needsReview || (!checked.isExclusiveResult && checked.missingDimensions.length > 0);
-        updated++;
+        updatedKeys.push(item.trackKey);
       }
     }
-    return { updated };
+    return { updated: updatedKeys.length, updatedKeys };
   }
 }

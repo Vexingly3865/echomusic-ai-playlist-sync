@@ -819,3 +819,57 @@ test('删除后云端短暂延迟只重读一次，核对失败不计入成功',
   api.getPlaylistTracksNew = () => ({ status: 0, msg: '读取失败' });
   await assert.rejects(service.kugou.deleteTracksVerified('2', '工作', [1]), /读取失败/);
 });
+
+test('批量重判只更新所选有效歌曲，按设置分批，停止后保留未处理的原推荐', async (t) => {
+  const { service, lists } = await fixture(t);
+  lists[1].ids.push(5, 6, 7, 8, 9, 10);
+  await service.db.saveSettings({
+    classifierMode: 'local', llmBatchSize: 2,
+    playlistRules: { 2: { description: '轻音乐' }, 3: { description: '年代' }, 4: { description: '专题' } },
+  });
+  const { predictions } = await service.scanAndPreview();
+  assert.equal(predictions.length, 8);
+  predictions[4].skipped = true;
+  predictions[5].localUnhearted = true;
+  predictions[6].ignorePermanent = true;
+  const calls = [];
+  const controller = new AbortController();
+  service.llmClient.classifyBatch = async (_profile, items) => {
+    calls.push(items.map((p) => p.trackKey));
+    return { results: items.map((p) => ({ id: p.trackKey, playlists: ['2', '3'], confidence: 0.9 })) };
+  };
+  const original = structuredClone(predictions.slice(2));
+  const result = await service.reclassifyItemsWithLlm(predictions.slice(0, 7), {
+    signal: controller.signal, onProgress: (done) => { if (done === 2) controller.abort(); },
+  });
+  assert.equal(result.stopped, true);
+  assert.equal(result.updated, 2);
+  assert.deepEqual(calls, [predictions.slice(0, 2).map((p) => p.trackKey)]);
+  assert.deepEqual(predictions.slice(2), original);
+  assert.equal(predictions[0].source, 'cloud-llm');
+  assert.equal(predictions[1].source, 'cloud-llm');
+  const next = await service.reclassifyItemsWithLlm(predictions.slice(1));
+  assert.equal(next.updated, 4);
+  assert.deepEqual(calls.map((c) => c.length), [2, 2, 2]);
+  assert.deepEqual(predictions.slice(4, 7), original.slice(2, 5));
+});
+
+test('批量重判后续批次错误时保留进度，普通扫描漏答保持原本地推荐', async (t) => {
+  const { service } = await fixture(t);
+  await service.db.saveSettings({ classifierMode: 'cloud', llmBatchSize: 1 });
+  service.llmClient.classifyBatch = async () => ({ results: [] });
+  const { predictions, warnings } = await service.scanAndPreview();
+  assert.equal(warnings.length, 0);
+  assert.ok(predictions.every((p) => p.source === p.localPrediction.source));
+  const original = structuredClone(predictions[1]);
+  let calls = 0;
+  service.llmClient.classifyBatch = async (_profile, items) => {
+    if (++calls === 2) throw new Error('模拟第二批失败');
+    return { results: [{ id: items[0].trackKey, playlists: ['2', '3'], confidence: 0.9 }] };
+  };
+  const result = await service.reclassifyItemsWithLlm(predictions);
+  assert.equal(result.updated, 1);
+  assert.match(result.failure, /后续批次/);
+  assert.deepEqual(predictions[1], original);
+  assert.equal(service.syncBusy, false);
+});

@@ -356,6 +356,65 @@
   font-weight: 600;
 }
 
+.aips-target-tabs {
+  display: flex;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  gap: 10px;
+  border-bottom: 1px solid var(--aips-border);
+}
+.aips-target-tab {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 6px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--aips-text-sub);
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+}
+.aips-target-tab > span:first-child {
+  white-space: nowrap;
+  max-width: 12em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.aips-target-tab[aria-selected="true"] {
+  color: var(--aips-primary-text);
+  border-bottom-color: var(--aips-primary);
+  font-weight: 600;
+}
+.aips-target-tab:focus-visible { outline: 2px solid var(--aips-primary); outline-offset: -3px; }
+.aips-tab-count { background: var(--aips-hover-bg); border-radius: 9px; padding: 0 6px; font-size: 11px; }
+.aips-review-bar .aips-song-query { flex: 1 1 156px; min-width: 0; max-width: 310px; }
+.aips-review-bar {
+  grid-template-columns: minmax(0, 1fr);
+  display: grid;
+  gap: 8px;
+  padding-block: 0 14px;
+}
+.aips-pick { font-size: 13px; cursor: pointer; }
+.aips-pick input[type="checkbox"], .aips-track-pick[type="checkbox"] {
+  appearance: auto;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--aips-primary);
+}
+.aips-track-card.is-picked {
+  background: color-mix(in srgb, var(--aips-primary) 5%, var(--aips-card-bg));
+}
+@container (max-width: 650px) {
+  .aips-track-top { flex-direction: column; }
+  .aips-track-top > div { max-width: 100%; overflow-wrap: anywhere; }
+}
+
 .aips-track-card {
   background: var(--aips-card-bg);
   border: 1px solid var(--aips-border);

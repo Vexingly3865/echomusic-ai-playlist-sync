@@ -314,26 +314,47 @@ export class AiPlaylistSyncService {
   /**
    * 预览中对单首或勾选曲目重新调用大模型判定
    */
-  async reclassifyItemsWithLlm(items) {
-    if (!this.lastSnapshot) throw new Error('请先执行扫描');
-    const settings = await this.db.getSettings();
-    this.checkPreviewGroups(settings);
-    const llmProfile = await this.getActiveLlmProfile(settings);
-    await this.completeDescriptions(settings, this.lastSnapshot.profiles, llmProfile);
-    this.lastSnapshot.ruleVersion = JSON.stringify(settings.playlistRules || {});
-    const result = await this.orchestrator.reclassifySelectedWithLlm({
-      items,
-      profiles: this.lastSnapshot.profiles,
-      llmProfile,
+  async reclassifyItemsWithLlm(items, { onProgress, signal } = {}) {
+    return this.withSyncLock(async () => {
+      const snap = this.lastSnapshot;
+      if (!snap) throw new Error('请先执行扫描');
+      const settings = await this.db.getSettings();
+      this.checkPreviewGroups(settings);
+      const selected = items.filter((p) => !p.localUnhearted && !p.ignorePermanent && !p.skipped);
+      if (!selected.length) throw new Error('没有可重判的曲目');
+      const llmProfile = await this.getActiveLlmProfile(settings);
+      await this.completeDescriptions(settings, snap.profiles, llmProfile, null, signal);
+      snap.ruleVersion = JSON.stringify(settings.playlistRules || {});
+
+      const limit = Math.max(1, Math.floor(Number(settings.llmBatchSize)) || 18);
+      const updated = new Set();
+      let stopped = false;
+      let failure = '';
+      for (let i = 0; i < selected.length; i += limit) {
+        const batch = selected.slice(i, i + limit);
+        onProgress?.(i, selected.length);
+        try {
+          if (signal?.aborted) throw new DOMException('已停止重判', 'AbortError');
+          if (snap !== this.lastSnapshot) throw new Error('预览已更新，请重新选择');
+          const result = await this.orchestrator.reclassifySelectedWithLlm({
+            items: batch, profiles: snap.profiles, llmProfile, signal,
+          });
+          for (const key of result.updatedKeys) updated.add(key);
+        } catch (err) {
+          if (err?.name === 'AbortError') stopped = true;
+          else if (!updated.size) throw err;
+          else failure = '后续批次请求失败';
+          break;
+        }
+      }
+      if (updated.size) {
+        const cache = new ScanCache(this.db, snap.userId);
+        await cache.loadAnswers();
+        for (const [key, value] of cache.answers) if (updated.has(value.trackKey)) cache.answers.delete(key);
+        await cache.saveAnswers();
+      }
+      return { updated: updated.size, updatedKeys: [...updated], stopped, failure };
     });
-    if (result.updated) {
-      const cache = new ScanCache(this.db, this.lastSnapshot.userId);
-      await cache.loadAnswers();
-      const selected = new Set(items.map((p) => p.trackKey));
-      for (const [key, value] of cache.answers) if (selected.has(value.trackKey)) cache.answers.delete(key);
-      await cache.saveAnswers();
-    }
-    return result;
   }
 
   /**
