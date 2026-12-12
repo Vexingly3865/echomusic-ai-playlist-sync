@@ -8,7 +8,7 @@ test('歌单选项卡按新目标计数，搜索和待确认可以叠加，勾�
   const profiles = ['工作', '90后', 'FF14'].map((name, i) => ({ listId: String(i + 1), name: '【AI】' + name }));
   const predictions = ['Rain', '回声', '临风', '雪夜'].map((title, i) => ({
     feature: { title, artistText: i > 1 ? '小舟' : '乐队', versionTags: [] }, trackKey: 't' + i,
-    track: { name: title }, needsReview: i !== 2, existingPlaylists: i === 2 ? [profiles[0]] : [],
+    track: { name: title }, reasons: ['不展示的推荐理由'], needsReview: i !== 2, existingPlaylists: i === 2 ? [profiles[0]] : [],
     selectedListIds: i === 3 ? ['3'] : ['1', '2'], skipped: i === 1,
   }));
   const requested = [];
@@ -29,6 +29,7 @@ test('歌单选项卡按新目标计数，搜索和待确认可以叠加，勾�
   const input = (value) => nodes(render()).find((n) => n.props?.type === 'search').props.onInput({ target: { value } });
   const pickAll = () => nodes(render()).find((n) => n.props?.type === 'checkbox').props.onChange({ target: { checked: true } });
   await click('一键整理歌单');
+  assert.doesNotMatch(text(render()), /不展示的推荐理由/);
   assert.deepEqual(tabs(), ['全部 4', '工作 2', '90后 3', 'FF14 1']);
   const confirm = () => text(buttons().find((n) => text(n).includes('确认执行')));
   const original = confirm();
@@ -112,20 +113,38 @@ test('长列表只渲染当前窗口附近的曲目，动态行高变化后仍�
   const { render } = mount((vue) => createVirtualList({ vue }).setup({
     items, kind: 'classify', renderRow: (item) => item.trackKey,
   }));
-  const viewport = { scrollTop: 0, clientHeight: 480, scrollHeight: 180 * items.length };
-  render().props.onVnodeMounted({ el: viewport });
+  const first = render();
+  const remaining = items.length - (first.children.length - 2);
+  const estimate = parseFloat(first.children.at(-1).props.style.height) / remaining;
+  let position = 0;
+  const viewport = {
+    clientHeight: 480, scrollHeight: estimate * items.length,
+    get scrollTop() { return position; },
+    set scrollTop(value) { position = Math.min(value, this.scrollHeight - this.clientHeight); },
+  };
+  first.props.onVnodeMounted({ el: viewport });
   change([{ target: viewport }, { target: { dataset: { index: '0' }, offsetHeight: 260 } }]);
   await Promise.resolve();
   const scroll = (offset) => {
     viewport.scrollTop = offset;
     render().props.onScroll({ currentTarget: viewport });
     const entries = render().children.slice(1, -1);
-    assert.ok(entries.length > 1 && entries.length < 12);
+    assert.ok(entries.length > 1 && entries.length < 20);
     return entries.map((node) => node.props.key);
   };
   assert.equal(scroll(0)[0], 'song0');
-  assert.ok(scroll(135000).includes('song750'));
-  assert.equal(scroll(viewport.scrollHeight + 80 - viewport.clientHeight).at(-1), 'song1499');
+  viewport.scrollHeight += 260 - estimate;
+  assert.ok(scroll(viewport.scrollHeight / 2).includes('song750'));
+  assert.equal(scroll(viewport.scrollHeight - viewport.clientHeight).at(-1), 'song1499');
+  // 拖动到底部后，新渲染的卡片因标签换行而变高，最后一首仍应完整可见。
+  viewport.scrollHeight += 235.5 - estimate;
+  change([{ target: { dataset: { index: '1499' } }, borderBoxSize: [{ blockSize: 235.5 }] }]);
+  await Promise.resolve();
+  assert.equal(viewport.scrollTop + viewport.clientHeight, viewport.scrollHeight);
+  assert.equal(scroll(0)[0], 'song0');
+  change([{ target: { dataset: { index: '0' }, offsetHeight: 200 } }]);
+  await Promise.resolve();
+  assert.equal(viewport.scrollTop, 0);
   render().props.onVnodeUnmounted();
   assert.ok(disconnected);
 });

@@ -667,25 +667,22 @@ export function createMainPage(ctx, service, { openSettings }) {
                       },
                       [
                         h('div', { class: 'aips-track-top' }, [
-                          h('div', { class: 'aips-track-info' }, [
-                            h('div', { class: 'aips-track-title-row' }, [
-                              h('input', {
-                                type: 'checkbox', class: 'aips-track-pick', 'aria-label': '选择重判 ' + (f.title || item.track.name),
-                                checked: picked.value.has(item.trackKey), disabled: busy.value || !canRejudge(item),
-                                onChange: (e) => {
-                                  if (e.target.checked) picked.value.add(item.trackKey);
-                                  else picked.value.delete(item.trackKey);
-                                },
-                              }),
-                              h('strong', { class: 'aips-track-name' }, f.title || item.track.name),
-                              item.needsReview && !item.localUnhearted ? h('span', { class: 'aips-badge aips-badge-warn' }, '待确认') : null,
-                              h('span', { class: 'aips-text-xs aips-muted' }, f.artistText),
-                              item.localUnhearted
-                                ? h('span', { class: 'aips-badge aips-badge-danger' }, '本地已取消红心（云端残留）')
-                                : h('span', { class: 'aips-badge' }, sourceBadgeLabel(item.source)),
-                              ...f.versionTags.map((vt) => h('span', { class: 'aips-badge aips-badge-warn' }, vt)),
-                            ]),
-                            h('div', { class: 'aips-text-xs aips-reason aips-mt-4' }, (item.reasons || []).join('；')),
+                          h('div', { class: 'aips-track-title-row' }, [
+                            h('input', {
+                              type: 'checkbox', class: 'aips-track-pick', 'aria-label': '选择重判 ' + (f.title || item.track.name),
+                              checked: picked.value.has(item.trackKey), disabled: busy.value || !canRejudge(item),
+                              onChange: (e) => {
+                                if (e.target.checked) picked.value.add(item.trackKey);
+                                else picked.value.delete(item.trackKey);
+                              },
+                            }),
+                            h('strong', { class: 'aips-track-name' }, f.title || item.track.name),
+                            item.needsReview && !item.localUnhearted ? h('span', { class: 'aips-badge aips-badge-warn' }, '待确认') : null,
+                            h('span', { class: 'aips-text-xs aips-muted' }, f.artistText),
+                            item.localUnhearted
+                              ? h('span', { class: 'aips-badge aips-badge-danger' }, '本地已取消红心（云端残留）')
+                              : h('span', { class: 'aips-badge' }, sourceBadgeLabel(item.source)),
+                            ...f.versionTags.map((vt) => h('span', { class: 'aips-badge aips-badge-warn' }, vt)),
                           ]),
                           h('div', { class: 'aips-row-gap aips-shrink-0' }, [
                             item.localUnhearted
@@ -738,7 +735,7 @@ export function createMainPage(ctx, service, { openSettings }) {
                         ]),
                         h(
                           'div',
-                          { class: 'aips-dim-picker aips-mt-8' },
+                          { class: 'aips-dim-picker' },
                           groupedProfiles.map((group) =>
                             h('div', { class: 'aips-dim-row', key: group.dim }, [
                               h('span', { class: 'aips-dim-label' }, group.label),

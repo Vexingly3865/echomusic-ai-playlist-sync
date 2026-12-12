@@ -5337,7 +5337,7 @@ function createVirtualList(ctx) {
       const sizes = new WeakMap();
       const offsets = computed(() => {
         void revision.value;
-        const estimate = props.kind === 'cleanup' ? 48 : 180;
+        const estimate = props.kind === 'cleanup' ? 48 : 88;
         const positions = [0];
         for (const item of props.items) {
           positions.push(positions[positions.length - 1] + (sizes.get(item) || estimate));
@@ -5345,21 +5345,28 @@ function createVirtualList(ctx) {
         return positions;
       });
       let viewport;
+      // 滚动时先记下是否到达末尾。新行换行后，测量前的 scrollHeight 已经变大。
+      let atEnd = false;
+      const onScroll = ({ currentTarget }) => {
+        const { scrollTop, clientHeight, scrollHeight } = currentTarget;
+        atEnd = scrollTop > 0 && scrollTop + clientHeight >= scrollHeight - 1;
+        top.value = scrollTop;
+      };
       const measure = new ResizeObserver((entries) => {
         if (!viewport) return;
         const before = offsets.value;
         const y = viewport.scrollTop;
         const anchor = rowAt(before, y);
-        const atEnd = y > 0 && y + viewport.clientHeight >= viewport.scrollHeight - 1;
         let changed = false;
-        for (const { target } of entries) {
+        for (const { target, borderBoxSize } of entries) {
           if (target === viewport) {
             height.value = viewport.clientHeight;
             continue;
           }
           const item = props.items[Number(target.dataset.index)];
-          if (!item || !target.offsetHeight || sizes.get(item) === target.offsetHeight) continue;
-          sizes.set(item, target.offsetHeight);
+          const size = borderBoxSize?.[0]?.blockSize ?? target.offsetHeight;
+          if (!item || !size || sizes.get(item) === size) continue;
+          sizes.set(item, size);
           changed = true;
         }
         if (!changed) return;
@@ -5380,7 +5387,7 @@ function createVirtualList(ctx) {
         const rows = props.items.slice(start, end).map((item, index) => h('div', {
           key: item.trackKey || item.id,
           'data-index': start + index,
-          style: { paddingBottom: props.kind === 'cleanup' ? '4px' : '12px' },
+          style: { paddingBottom: props.kind === 'cleanup' ? '4px' : '8px' },
           onVnodeMounted: ({ el }) => measure.observe(el),
           onVnodeUnmounted: ({ el }) => measure.unobserve(el),
         }, [props.renderRow(item)]));
@@ -5389,7 +5396,7 @@ function createVirtualList(ctx) {
           'aria-label': props.kind === 'cleanup' ? '待清理列表' : '待归类列表',
           onVnodeMounted: ({ el }) => { viewport = el; measure.observe(el); },
           onVnodeUnmounted: () => { viewport = null; measure.disconnect(); },
-          onScroll: (e) => { top.value = e.currentTarget.scrollTop; },
+          onScroll,
         }, [
           h('div', { style: { height: positions[start] + 'px' } }),
           ...rows,
@@ -6445,25 +6452,22 @@ function createMainPage(ctx, service, { openSettings }) {
                       },
                       [
                         h('div', { class: 'aips-track-top' }, [
-                          h('div', { class: 'aips-track-info' }, [
-                            h('div', { class: 'aips-track-title-row' }, [
-                              h('input', {
-                                type: 'checkbox', class: 'aips-track-pick', 'aria-label': '选择重判 ' + (f.title || item.track.name),
-                                checked: picked.value.has(item.trackKey), disabled: busy.value || !canRejudge(item),
-                                onChange: (e) => {
-                                  if (e.target.checked) picked.value.add(item.trackKey);
-                                  else picked.value.delete(item.trackKey);
-                                },
-                              }),
-                              h('strong', { class: 'aips-track-name' }, f.title || item.track.name),
-                              item.needsReview && !item.localUnhearted ? h('span', { class: 'aips-badge aips-badge-warn' }, '待确认') : null,
-                              h('span', { class: 'aips-text-xs aips-muted' }, f.artistText),
-                              item.localUnhearted
-                                ? h('span', { class: 'aips-badge aips-badge-danger' }, '本地已取消红心（云端残留）')
-                                : h('span', { class: 'aips-badge' }, sourceBadgeLabel(item.source)),
-                              ...f.versionTags.map((vt) => h('span', { class: 'aips-badge aips-badge-warn' }, vt)),
-                            ]),
-                            h('div', { class: 'aips-text-xs aips-reason aips-mt-4' }, (item.reasons || []).join('；')),
+                          h('div', { class: 'aips-track-title-row' }, [
+                            h('input', {
+                              type: 'checkbox', class: 'aips-track-pick', 'aria-label': '选择重判 ' + (f.title || item.track.name),
+                              checked: picked.value.has(item.trackKey), disabled: busy.value || !canRejudge(item),
+                              onChange: (e) => {
+                                if (e.target.checked) picked.value.add(item.trackKey);
+                                else picked.value.delete(item.trackKey);
+                              },
+                            }),
+                            h('strong', { class: 'aips-track-name' }, f.title || item.track.name),
+                            item.needsReview && !item.localUnhearted ? h('span', { class: 'aips-badge aips-badge-warn' }, '待确认') : null,
+                            h('span', { class: 'aips-text-xs aips-muted' }, f.artistText),
+                            item.localUnhearted
+                              ? h('span', { class: 'aips-badge aips-badge-danger' }, '本地已取消红心（云端残留）')
+                              : h('span', { class: 'aips-badge' }, sourceBadgeLabel(item.source)),
+                            ...f.versionTags.map((vt) => h('span', { class: 'aips-badge aips-badge-warn' }, vt)),
                           ]),
                           h('div', { class: 'aips-row-gap aips-shrink-0' }, [
                             item.localUnhearted
@@ -6516,7 +6520,7 @@ function createMainPage(ctx, service, { openSettings }) {
                         ]),
                         h(
                           'div',
-                          { class: 'aips-dim-picker aips-mt-8' },
+                          { class: 'aips-dim-picker' },
                           groupedProfiles.map((group) =>
                             h('div', { class: 'aips-dim-row', key: group.dim }, [
                               h('span', { class: 'aips-dim-label' }, group.label),
