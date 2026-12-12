@@ -69,7 +69,8 @@ test('分组说明可查看、微调或清空，设置页不提供关键词和�
   await mounted();
   const click = (label) => nodes(render()).find((n) => n.tag === 'button' && text(n) === label).props.onClick();
   const field = () => nodes(render()).find((n) => n.tag === 'textarea').props;
-  click('编辑');
+  nodes(render()).find((n) => n.tag === 'select').props.onChange({ target: { value: 'exclusive' } });
+  assert.match(text(render()), /分组已变更，请核对原说明/);
   assert.equal(field().value, original);
   assert.doesNotMatch(text(render()), /关键词|排除词/);
   field().onInput({ target: { value: '只收录主题曲与配乐' } });

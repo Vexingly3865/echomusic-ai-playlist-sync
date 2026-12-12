@@ -235,7 +235,11 @@ export function createSettingsPanel(ctx, service) {
       const renderDescription = (p) => {
         const id = p.listId;
         const value = settings.playlistRules[id]?.description || '';
+        const groupChanged = settings.playlistGroups[id] !== JSON.parse(savedOptions.value || '{}').playlistGroups?.[id];
         return h('div', { class: 'aips-rule-fields' }, [
+          groupChanged && value.trim()
+            ? hint('分组已变更，请核对原说明。可直接修改，或清空后保存，让下次 AI 分类重新填写。')
+            : null,
           h('label', { class: 'aips-field' }, [
             '分组说明',
             h('textarea', {
@@ -291,6 +295,7 @@ export function createSettingsPanel(ctx, service) {
                   onChange: (e) => {
                     if (e.target.value === 'auto') delete settings.playlistGroups[p.listId];
                     else settings.playlistGroups[p.listId] = e.target.value;
+                    if (description) editingDescription.value = p.listId;
                   },
                 }, [
                   h('option', { value: 'auto' }, '自动识别'),

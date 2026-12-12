@@ -1705,6 +1705,29 @@ class KugouClient {
     return res;
   }
 
+  // 删除接口的整体成功不代表所有曲目都已移出。只重读，不重复发送删除请求。
+  async deleteTracksVerified(listId, name, fileIds, signal) {
+    const ids = [...new Set(fileIds.map(Number))];
+    if (!ids.length || ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+      throw new Error('无法确认云端曲目编号，已停止删除');
+    }
+    await this.deleteTracksRaw(listId, ids, signal);
+    const read = async () => {
+      const { tracks } = await this.readPlaylistTracks(listId, name, signal);
+      if (tracks.some((t) => !t.fileId)) throw new Error('删除后无法核对曲目编号，请重新扫描');
+      return tracks;
+    };
+    let tracks = await read();
+    const requested = new Set(ids);
+    if (tracks.some((t) => requested.has(t.fileId))) {
+      await sleepAbortable(randomJitter(this.settings.throttleMinMs, this.settings.throttleMaxMs), signal);
+      tracks = await read();
+    }
+    const present = new Set(tracks.map((t) => t.fileId));
+    const removed = new Set(ids.filter((id) => !present.has(id)));
+    return { removed, tracks, remaining: ids.length - removed.size };
+  }
+
   async saveTrackOrderRaw(listId, listVer, orderPairs, type = 0, signal) {
     if (!orderPairs.length) return { status: 1 };
     const dataStr = orderPairs.map((p) => `${p.fileId}|${p.sort}`).join(',');
@@ -3468,17 +3491,6 @@ async function executeSyncPlan({
       plannedAdd: plannedAddCount,
       summary: { ...context, playlists: involvedListIds.length },
     });
-    // 0. 写入永久忽略清单（立即本地持久化）
-    for (const ign of plan.ignoreEntries || []) {
-      await db.addIgnoredTrack(ign.track, ign.reason || '用户标记仅留我喜欢');
-      runItemsLog.push({
-        runId, action: 'ignore', listId: '', listName: '',
-        trackKey: ign.track.trackKey, track: ign.track, status: 'ok',
-      });
-    }
-
-    await saveProgress();
-
     // 1. 执行前快照漂移与熔断二次校验（TOCTOU 防护）
     const userId = await kugouClient.getCurrentUserId(signal);
     const catalog = await kugouClient.getAllUserPlaylists(signal);
@@ -3510,6 +3522,21 @@ async function executeSyncPlan({
       }
     }
     const exclusiveSet = buildMatchKeySet(exclusiveTracks);
+    // 先通过账号、歌单及熔断检查，再写入本机忽略清单。
+    if (plan.ignoreEntries?.length && plan.userId &&
+        String(await kugouClient.getCurrentUserId(signal)) !== String(plan.userId)) {
+      throw new Error('酷狗账号已切换，请重新扫描');
+    }
+    for (const ign of plan.ignoreEntries || []) {
+      await db.addIgnoredTrack(ign.track, ign.reason || '用户标记仅留我喜欢');
+      runItemsLog.push({
+        runId, action: 'ignore', listId: '', listName: '',
+        trackKey: ign.track.trackKey, track: ign.track, status: 'ok',
+      });
+    }
+
+    await saveProgress();
+
     await db.invalidatePlaylists?.(involvedListIds);
 
     // 2. 阶段 A：先清理非红心 & 独占冲突
@@ -3541,40 +3568,30 @@ async function executeSyncPlan({
         const chunk = validItems.slice(i, i + delBatchSize);
         const fileIds = chunk.map((c) => c.fileId);
 
+        let verified;
+        let failure;
         try {
-          await kugouClient.deleteTracksRaw(listId, fileIds, signal);
-          actualRemove += chunk.length;
-          completedOps += chunk.length;
-          for (const c of chunk) {
-            runItemsLog.push({
-              runId,
-              action: 'remove',
-              listId,
-              listName: group.listName,
-              trackKey: c.track.trackKey,
-              track: c.track,
-              status: 'ok',
-              error: '',
-            });
+          verified = await kugouClient.deleteTracksVerified(listId, group.listName, fileIds, signal);
+          if (verified.remaining) {
+            failure = new Error(`歌单『${group.listName}』仍有 ${verified.remaining} 首未移出，请在整理记录中核对`);
           }
         } catch (err) {
           if (err?.name === 'AbortError') throw err;
-          for (const c of chunk) {
-            runItemsLog.push({
-              runId,
-              action: 'remove',
-              listId,
-              listName: group.listName,
-              trackKey: c.track.trackKey,
-              track: { ...c.track, reasonType: c.reasonType },
-              status: 'failed',
-              error: err?.message || String(err),
-            });
-          }
-          throw err;
+          failure = err;
         }
-
+        for (const c of chunk) {
+          const removed = verified?.removed.has(Number(c.fileId));
+          if (removed) actualRemove++;
+          runItemsLog.push({
+            runId, action: 'remove', listId, listName: group.listName, trackKey: c.track.trackKey,
+            track: removed ? c.track : { ...c.track, reasonType: c.reasonType },
+            status: removed ? 'ok' : 'failed',
+            error: removed ? '' : failure?.message || '未能确认删除结果，请重新扫描',
+          });
+        }
+        completedOps += chunk.length;
         await saveProgress();
+        if (failure) throw failure;
         updateTaskItem(listId, { status: 'running', detail: `已清理 ${Math.min(i + chunk.length, validItems.length)}/${validItems.length}` });
         if (i + delBatchSize < validItems.length) {
           await sleepAbortable(randomJitter(minMs, maxMs), signal);
@@ -3786,9 +3803,11 @@ async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings, trackKey
       for (let i = 0; i < targets.length; i += 40) {
         const chunk = targets.slice(i, i + 40);
         const files = [...new Set(chunk.map((target) => target.fileId))];
-        await kugouClient.deleteTracksRaw(listId, files, signal);
-        await db.markUndone(runId, chunk.map((target) => target.row));
-        revertedRemove += files.length;
+        const { removed, remaining } = await kugouClient.deleteTracksVerified(listId, rows[0].listName, files, signal);
+        const done = chunk.filter((target) => removed.has(target.fileId));
+        if (done.length) await db.markUndone(runId, done.map((target) => target.row));
+        revertedRemove += removed.size;
+        if (remaining) throw new Error(`撤销未完成，歌单『${rows[0].listName}』仍有 ${remaining} 首未移出`);
         if (i + 40 < targets.length) await sleepAbortable(randomJitter(minMs, maxMs), signal);
       }
     }
@@ -4679,11 +4698,47 @@ class AiPlaylistSyncService {
    * 使用真实云端 fileId 彻底从『我喜欢』删除云端残留红心曲目
    */
   async removeGhostLikedTrack(track) {
-    if (!this.lastSnapshot?.liked?.listId) throw new Error('请先执行扫描');
-    if (!track?.fileId) throw new Error('缺少有效的云端 fileId，无法删除');
-    const likedListId = this.lastSnapshot.liked.listId;
+    return this.withSyncLock(() => this.deleteGhostAfterCheck(track));
+  }
+
+  async deleteGhostAfterCheck(track) {
+    const snap = this.lastSnapshot;
+    if (!snap?.liked?.listId || !snap.userId) throw new Error('请先执行扫描');
+    if (!track?.fileId || !snap.predictions.some((p) => p.localUnhearted &&
+        p.trackKey === track.trackKey && p.track.fileId === track.fileId)) {
+      throw new Error('无法核对云端残留记录，请重新扫描');
+    }
+    const userId = await this.kugou.getCurrentUserId();
+    if (String(snap.userId) !== userId) throw new Error('酷狗账号已切换，请重新扫描');
+    const catalog = await this.kugou.getAllUserPlaylists();
+    const { liked } = this.kugou.classifyOwnedPlaylists(catalog, userId);
+    const likedListId = liked.listId;
+    if (likedListId !== snap.liked.listId || (snap.liked.globalId && snap.liked.globalId !== liked.globalId)) {
+      throw new Error('「我喜欢」歌单已变化，请重新扫描');
+    }
+    const live = await this.kugou.readPlaylistTracks(likedListId, liked.name);
+    if (!live.tracks.some((t) => t.fileId === track.fileId && t.trackKey === track.trackKey)) {
+      throw new Error('云端红心记录已变化，请重新扫描');
+    }
     await this.db.invalidatePlaylists([likedListId]);
-    await this.kugou.deleteTracksRaw(likedListId, [track.fileId]);
+    if (this.lastSnapshot !== snap || await this.kugou.getCurrentUserId() !== userId) {
+      throw new Error('账号或预览已变化，请重新扫描');
+    }
+    const store = this.ctx.stores?.playlist;
+    const identity = { mixSongId: track.mixId, hash: track.hash, id: track.mixId || track.hash };
+    const checkLocal = () => {
+      if (!store?.favoritesLoaded || typeof store.isFavoriteSong !== 'function') {
+        throw new Error('暂时无法核对本地红心，请在歌单加载完成后重试');
+      }
+      if (store.isFavoriteSong(identity) !== false) throw new Error('本地已重新点亮红心，已停止清理，请重新扫描');
+    };
+    checkLocal();
+    const { remaining, tracks } = await this.kugou.deleteTracksVerified(likedListId, liked.name, [track.fileId]);
+    if (remaining || tracks.some((t) => t.trackKey === track.trackKey)) {
+      throw new Error('云端仍有这首歌的红心记录，请重新扫描');
+    }
+    if (this.lastSnapshot !== snap) throw new Error('预览已变化，请重新扫描核对结果');
+    checkLocal();
 
     // 同步清理当前预览快照和宿主内存状态
     this.lastSnapshot.predictions = this.lastSnapshot.predictions.filter(
@@ -4693,9 +4748,7 @@ class AiPlaylistSyncService {
       (t) => String(t.fileId) !== String(track.fileId)
     );
     try {
-      this.ctx.stores?.playlist?.forgetPlaylistSongs?.(likedListId, [
-        { mixSongId: track.mixId, hash: track.hash, id: track.mixId || track.hash },
-      ]);
+      store.forgetPlaylistSongs?.(likedListId, [identity]);
     } catch {
       // ignore
     }
@@ -6261,7 +6314,11 @@ function createSettingsPanel(ctx, service) {
       const renderDescription = (p) => {
         const id = p.listId;
         const value = settings.playlistRules[id]?.description || '';
+        const groupChanged = settings.playlistGroups[id] !== JSON.parse(savedOptions.value || '{}').playlistGroups?.[id];
         return h('div', { class: 'aips-rule-fields' }, [
+          groupChanged && value.trim()
+            ? hint('分组已变更，请核对原说明。可直接修改，或清空后保存，让下次 AI 分类重新填写。')
+            : null,
           h('label', { class: 'aips-field' }, [
             '分组说明',
             h('textarea', {
@@ -6317,6 +6374,7 @@ function createSettingsPanel(ctx, service) {
                   onChange: (e) => {
                     if (e.target.value === 'auto') delete settings.playlistGroups[p.listId];
                     else settings.playlistGroups[p.listId] = e.target.value;
+                    if (description) editingDescription.value = p.listId;
                   },
                 }, [
                   h('option', { value: 'auto' }, '自动识别'),

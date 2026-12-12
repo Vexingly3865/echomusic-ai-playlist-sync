@@ -197,17 +197,6 @@ export async function executeSyncPlan({
       plannedAdd: plannedAddCount,
       summary: { ...context, playlists: involvedListIds.length },
     });
-    // 0. 写入永久忽略清单（立即本地持久化）
-    for (const ign of plan.ignoreEntries || []) {
-      await db.addIgnoredTrack(ign.track, ign.reason || '用户标记仅留我喜欢');
-      runItemsLog.push({
-        runId, action: 'ignore', listId: '', listName: '',
-        trackKey: ign.track.trackKey, track: ign.track, status: 'ok',
-      });
-    }
-
-    await saveProgress();
-
     // 1. 执行前快照漂移与熔断二次校验（TOCTOU 防护）
     const userId = await kugouClient.getCurrentUserId(signal);
     const catalog = await kugouClient.getAllUserPlaylists(signal);
@@ -239,6 +228,21 @@ export async function executeSyncPlan({
       }
     }
     const exclusiveSet = buildMatchKeySet(exclusiveTracks);
+    // 先通过账号、歌单及熔断检查，再写入本机忽略清单。
+    if (plan.ignoreEntries?.length && plan.userId &&
+        String(await kugouClient.getCurrentUserId(signal)) !== String(plan.userId)) {
+      throw new Error('酷狗账号已切换，请重新扫描');
+    }
+    for (const ign of plan.ignoreEntries || []) {
+      await db.addIgnoredTrack(ign.track, ign.reason || '用户标记仅留我喜欢');
+      runItemsLog.push({
+        runId, action: 'ignore', listId: '', listName: '',
+        trackKey: ign.track.trackKey, track: ign.track, status: 'ok',
+      });
+    }
+
+    await saveProgress();
+
     await db.invalidatePlaylists?.(involvedListIds);
 
     // 2. 阶段 A：先清理非红心 & 独占冲突
@@ -270,40 +274,30 @@ export async function executeSyncPlan({
         const chunk = validItems.slice(i, i + delBatchSize);
         const fileIds = chunk.map((c) => c.fileId);
 
+        let verified;
+        let failure;
         try {
-          await kugouClient.deleteTracksRaw(listId, fileIds, signal);
-          actualRemove += chunk.length;
-          completedOps += chunk.length;
-          for (const c of chunk) {
-            runItemsLog.push({
-              runId,
-              action: 'remove',
-              listId,
-              listName: group.listName,
-              trackKey: c.track.trackKey,
-              track: c.track,
-              status: 'ok',
-              error: '',
-            });
+          verified = await kugouClient.deleteTracksVerified(listId, group.listName, fileIds, signal);
+          if (verified.remaining) {
+            failure = new Error(`歌单『${group.listName}』仍有 ${verified.remaining} 首未移出，请在整理记录中核对`);
           }
         } catch (err) {
           if (err?.name === 'AbortError') throw err;
-          for (const c of chunk) {
-            runItemsLog.push({
-              runId,
-              action: 'remove',
-              listId,
-              listName: group.listName,
-              trackKey: c.track.trackKey,
-              track: { ...c.track, reasonType: c.reasonType },
-              status: 'failed',
-              error: err?.message || String(err),
-            });
-          }
-          throw err;
+          failure = err;
         }
-
+        for (const c of chunk) {
+          const removed = verified?.removed.has(Number(c.fileId));
+          if (removed) actualRemove++;
+          runItemsLog.push({
+            runId, action: 'remove', listId, listName: group.listName, trackKey: c.track.trackKey,
+            track: removed ? c.track : { ...c.track, reasonType: c.reasonType },
+            status: removed ? 'ok' : 'failed',
+            error: removed ? '' : failure?.message || '未能确认删除结果，请重新扫描',
+          });
+        }
+        completedOps += chunk.length;
         await saveProgress();
+        if (failure) throw failure;
         updateTaskItem(listId, { status: 'running', detail: `已清理 ${Math.min(i + chunk.length, validItems.length)}/${validItems.length}` });
         if (i + delBatchSize < validItems.length) {
           await sleepAbortable(randomJitter(minMs, maxMs), signal);
@@ -515,9 +509,11 @@ export async function rollbackSyncRun({ ctx, db, kugouClient, runId, settings, t
       for (let i = 0; i < targets.length; i += 40) {
         const chunk = targets.slice(i, i + 40);
         const files = [...new Set(chunk.map((target) => target.fileId))];
-        await kugouClient.deleteTracksRaw(listId, files, signal);
-        await db.markUndone(runId, chunk.map((target) => target.row));
-        revertedRemove += files.length;
+        const { removed, remaining } = await kugouClient.deleteTracksVerified(listId, rows[0].listName, files, signal);
+        const done = chunk.filter((target) => removed.has(target.fileId));
+        if (done.length) await db.markUndone(runId, done.map((target) => target.row));
+        revertedRemove += removed.size;
+        if (remaining) throw new Error(`撤销未完成，歌单『${rows[0].listName}』仍有 ${remaining} 首未移出`);
         if (i + 40 < targets.length) await sleepAbortable(randomJitter(minMs, maxMs), signal);
       }
     }

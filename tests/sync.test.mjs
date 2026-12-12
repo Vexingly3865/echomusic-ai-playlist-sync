@@ -221,14 +221,15 @@ test('首次刷新分组只读取歌单目录，再次打开设置无需联网�
 });
 
 test('酷狗未确认删除时保留云端红心的预览和宿主缓存，确认成功后才清除', async (t) => {
-  const { ctx, service } = await fixture(t);
+  const { ctx, service, lists } = await fixture(t);
   const track = normalizeRemoteTrack(rawTrack(1));
   const snap = service.lastSnapshot = {
+    userId: '7',
     liked: { listId: '1', tracks: [track] },
-    predictions: [{ trackKey: track.trackKey, track }],
+    predictions: [{ trackKey: track.trackKey, track, localUnhearted: true }],
   };
   let forgotten = 0;
-  ctx.stores = { playlist: { forgetPlaylistSongs: () => forgotten++ } };
+  ctx.stores = { playlist: { favoritesLoaded: true, isFavoriteSong: () => false, forgetPlaylistSongs: () => forgotten++ } };
   for (const reply of [
     { status: 0, error_code: 10001, msg: '删除被拒绝' },
     { status: 1, errcode: '123' }, { ok: true, data: { status: 0 } }, { ok: false }, {}, null,
@@ -241,6 +242,7 @@ test('酷狗未确认删除时保留云端红心的预览和宿主缓存，确�
   }
   ctx.kugou.playlist.deletePlaylistTrack = (id, files) => {
     assert.deepEqual([id, files], ['1', '1']);
+    lists[1].ids = [2, 3, 4];
     return { status: '1', error_code: 0 };
   };
   await service.removeGhostLikedTrack(track);
@@ -713,4 +715,107 @@ test('已有分类无需重判时，AI 整理仍可为新建空歌单批量补�
   assert.equal(Object.keys((await service.db.getSettings()).playlistRules).length, 12);
   service.llmClient.describePlaylists = async () => { throw new DOMException('中止', 'AbortError'); };
   await assert.rejects(service.scanAndPreview(null, null, { full: true }), { name: 'AbortError' });
+});
+
+test('删除接口返回成功但只移出一首时，按实读结果分别记录，重试只处理剩余项', async (t) => {
+  const { service, ctx, lists } = await fixture(t);
+  await service.db.saveSettings({ classifierMode: 'local', throttleMinMs: 0, throttleMaxMs: 0 });
+  lists[2].ids = [1, 2, 3, 8, 9];
+  const snap = await service.scanAndPreview();
+  for (const p of snap.predictions) p.skipped = true;
+  const calls = [];
+  ctx.kugou.playlist.deletePlaylistTrack = (id, files) => {
+    calls.push(files);
+    lists[id].ids = lists[id].ids.filter((n) => n !== Number(files.split(',')[0]));
+    return { status: 1 };
+  };
+  await assert.rejects(service.runConfirmedSync(), /仍有 1 首未移出/);
+  const [run] = await service.db.getSyncRuns();
+  assert.deepEqual([run.actualRemove, run.undoable, run.failed, run.status], [1, 1, 1, 'error']);
+  const rows = await service.db.getSyncRunItems(run.runId);
+  assert.deepEqual(rows.map((row) => [row.track.fileId, row.status]), [[8, 'ok'], [9, 'failed']]);
+  assert.deepEqual(calls, ['8,9']);
+  await service.retryFailed(run.runId);
+  assert.deepEqual(calls, ['8,9', '9']);
+  assert.deepEqual(lists[2].ids, [1, 2, 3]);
+});
+
+test('撤销实读发现仅部分成功时只标记已移出的条目，第二次只重试未撤销部分', async (t) => {
+  const { service, ctx, lists, db, runId } = await historyFixture(t, [[1, 2, 'add', 'ok'], [2, 2, 'add', 'ok']]);
+  const calls = [];
+  ctx.kugou.playlist.deletePlaylistTrack = (id, files) => {
+    calls.push(files);
+    lists[id].ids = lists[id].ids.filter((n) => n !== Number(files.split(',')[0]));
+    return { status: 1 };
+  };
+  await assert.rejects(service.rollbackRun(runId), /撤销未完成/);
+  assert.deepEqual((await db.getSyncRunItems(runId)).map((r) => r.status), ['undone', 'ok']);
+  await service.rollbackRun(runId);
+  assert.deepEqual(calls, ['1,2', '2']);
+});
+
+test('云端红心清理时拦截重新点亮、宿主未加载、账号切换及同一文件编号被替换', async (t) => {
+  const { service, ctx } = await fixture(t);
+  await service.db.saveSettings({ classifierMode: 'local', throttleMinMs: 0, throttleMaxMs: 0 });
+  let fav = false;
+  let forgotten = 0;
+  let deletes = 0;
+  ctx.stores = { playlist: { favoritesLoaded: true, isFavoriteSong: () => fav, forgetPlaylistSongs: () => forgotten++ } };
+  const snap = await service.scanAndPreview();
+  const { track } = snap.predictions.find((p) => p.localUnhearted);
+  const api = ctx.kugou.playlist;
+  api.deletePlaylistTrack = () => { deletes++; return { status: 1 }; };
+  fav = true;
+  await assert.rejects(service.removeGhostLikedTrack(track), /重新点亮/);
+  fav = false;
+  ctx.stores.playlist.favoritesLoaded = false;
+  await assert.rejects(service.removeGhostLikedTrack(track), /无法核对本地/);
+  ctx.stores.playlist.favoritesLoaded = true;
+  ctx.kugou.user.getUserDetail = () => ({ userid: 8 });
+  await assert.rejects(service.removeGhostLikedTrack(track), /切换/);
+  ctx.kugou.user.getUserDetail = () => ({ userid: 7 });
+  const read = api.getPlaylistTracksNew;
+  api.getPlaylistTracksNew = (id) => {
+    const res = read(id);
+    res.data.info.find((x) => x.fileid === track.fileId).hash = 'REPLACED';
+    return res;
+  };
+  await assert.rejects(service.removeGhostLikedTrack(track), /已变化/);
+  assert.equal(deletes, 0);
+  api.getPlaylistTracksNew = read;
+  await assert.rejects(service.removeGhostLikedTrack(track), /云端仍有/);
+  assert.equal(deletes, 1);
+  assert.equal(forgotten, 0);
+  assert.ok(snap.predictions.some((p) => p.trackKey === track.trackKey));
+});
+
+test('预览后切换账号时不写入永久忽略和成功明细', async (t) => {
+  const { service, ctx } = await fixture(t);
+  await service.db.saveSettings({ classifierMode: 'local' });
+  const snap = await service.scanAndPreview();
+  snap.predictions[0].ignorePermanent = true;
+  ctx.kugou.user.getUserDetail = () => ({ userid: 8 });
+  await assert.rejects(service.runConfirmedSync(), /已切换/);
+  assert.deepEqual(await service.db.getIgnoredTracks(), []);
+  const [run] = await service.db.getSyncRuns();
+  assert.deepEqual(await service.db.getSyncRunItems(run.runId), []);
+});
+
+test('删除后云端短暂延迟只重读一次，核对失败不计入成功', async (t) => {
+  const { ctx, service, lists } = await fixture(t);
+  service.kugou.updateSettings({ throttleMinMs: 0, throttleMaxMs: 0 });
+  const api = ctx.kugou.playlist;
+  const read = api.getPlaylistTracksNew;
+  let deletes = 0;
+  let reads = 0;
+  api.deletePlaylistTrack = () => { deletes++; return { status: 1 }; };
+  api.getPlaylistTracksNew = (id) => {
+    if (++reads === 2) lists[2].ids = [1, 2];
+    return read(id);
+  };
+  const result = await service.kugou.deleteTracksVerified('2', '工作', [3]);
+  assert.equal(result.remaining, 0);
+  assert.deepEqual([deletes, reads], [1, 2]);
+  api.getPlaylistTracksNew = () => ({ status: 0, msg: '读取失败' });
+  await assert.rejects(service.kugou.deleteTracksVerified('2', '工作', [1]), /读取失败/);
 });

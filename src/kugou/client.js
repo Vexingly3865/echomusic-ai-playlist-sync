@@ -396,6 +396,29 @@ export class KugouClient {
     return res;
   }
 
+  // 删除接口的整体成功不代表所有曲目都已移出。只重读，不重复发送删除请求。
+  async deleteTracksVerified(listId, name, fileIds, signal) {
+    const ids = [...new Set(fileIds.map(Number))];
+    if (!ids.length || ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+      throw new Error('无法确认云端曲目编号，已停止删除');
+    }
+    await this.deleteTracksRaw(listId, ids, signal);
+    const read = async () => {
+      const { tracks } = await this.readPlaylistTracks(listId, name, signal);
+      if (tracks.some((t) => !t.fileId)) throw new Error('删除后无法核对曲目编号，请重新扫描');
+      return tracks;
+    };
+    let tracks = await read();
+    const requested = new Set(ids);
+    if (tracks.some((t) => requested.has(t.fileId))) {
+      await sleepAbortable(randomJitter(this.settings.throttleMinMs, this.settings.throttleMaxMs), signal);
+      tracks = await read();
+    }
+    const present = new Set(tracks.map((t) => t.fileId));
+    const removed = new Set(ids.filter((id) => !present.has(id)));
+    return { removed, tracks, remaining: ids.length - removed.size };
+  }
+
   async saveTrackOrderRaw(listId, listVer, orderPairs, type = 0, signal) {
     if (!orderPairs.length) return { status: 1 };
     const dataStr = orderPairs.map((p) => `${p.fileId}|${p.sort}`).join(',');

@@ -340,11 +340,47 @@ export class AiPlaylistSyncService {
    * 使用真实云端 fileId 彻底从『我喜欢』删除云端残留红心曲目
    */
   async removeGhostLikedTrack(track) {
-    if (!this.lastSnapshot?.liked?.listId) throw new Error('请先执行扫描');
-    if (!track?.fileId) throw new Error('缺少有效的云端 fileId，无法删除');
-    const likedListId = this.lastSnapshot.liked.listId;
+    return this.withSyncLock(() => this.deleteGhostAfterCheck(track));
+  }
+
+  async deleteGhostAfterCheck(track) {
+    const snap = this.lastSnapshot;
+    if (!snap?.liked?.listId || !snap.userId) throw new Error('请先执行扫描');
+    if (!track?.fileId || !snap.predictions.some((p) => p.localUnhearted &&
+        p.trackKey === track.trackKey && p.track.fileId === track.fileId)) {
+      throw new Error('无法核对云端残留记录，请重新扫描');
+    }
+    const userId = await this.kugou.getCurrentUserId();
+    if (String(snap.userId) !== userId) throw new Error('酷狗账号已切换，请重新扫描');
+    const catalog = await this.kugou.getAllUserPlaylists();
+    const { liked } = this.kugou.classifyOwnedPlaylists(catalog, userId);
+    const likedListId = liked.listId;
+    if (likedListId !== snap.liked.listId || (snap.liked.globalId && snap.liked.globalId !== liked.globalId)) {
+      throw new Error('「我喜欢」歌单已变化，请重新扫描');
+    }
+    const live = await this.kugou.readPlaylistTracks(likedListId, liked.name);
+    if (!live.tracks.some((t) => t.fileId === track.fileId && t.trackKey === track.trackKey)) {
+      throw new Error('云端红心记录已变化，请重新扫描');
+    }
     await this.db.invalidatePlaylists([likedListId]);
-    await this.kugou.deleteTracksRaw(likedListId, [track.fileId]);
+    if (this.lastSnapshot !== snap || await this.kugou.getCurrentUserId() !== userId) {
+      throw new Error('账号或预览已变化，请重新扫描');
+    }
+    const store = this.ctx.stores?.playlist;
+    const identity = { mixSongId: track.mixId, hash: track.hash, id: track.mixId || track.hash };
+    const checkLocal = () => {
+      if (!store?.favoritesLoaded || typeof store.isFavoriteSong !== 'function') {
+        throw new Error('暂时无法核对本地红心，请在歌单加载完成后重试');
+      }
+      if (store.isFavoriteSong(identity) !== false) throw new Error('本地已重新点亮红心，已停止清理，请重新扫描');
+    };
+    checkLocal();
+    const { remaining, tracks } = await this.kugou.deleteTracksVerified(likedListId, liked.name, [track.fileId]);
+    if (remaining || tracks.some((t) => t.trackKey === track.trackKey)) {
+      throw new Error('云端仍有这首歌的红心记录，请重新扫描');
+    }
+    if (this.lastSnapshot !== snap) throw new Error('预览已变化，请重新扫描核对结果');
+    checkLocal();
 
     // 同步清理当前预览快照和宿主内存状态
     this.lastSnapshot.predictions = this.lastSnapshot.predictions.filter(
@@ -354,9 +390,7 @@ export class AiPlaylistSyncService {
       (t) => String(t.fileId) !== String(track.fileId)
     );
     try {
-      this.ctx.stores?.playlist?.forgetPlaylistSongs?.(likedListId, [
-        { mixSongId: track.mixId, hash: track.hash, id: track.mixId || track.hash },
-      ]);
+      store.forgetPlaylistSongs?.(likedListId, [identity]);
     } catch {
       // ignore
     }
