@@ -580,7 +580,11 @@
 .aips-settings-root {
   --aips-accent: color-mix(in srgb, var(--aips-primary) 54%, #08543c);
   --aips-active-bg: color-mix(in srgb, var(--aips-primary) 7%, var(--aips-card-bg));
+  /* 宿主弹窗使用纵向 flex，自动外边距和尺寸容器会使未指定的宽度收缩为 0。 */
   container-type: inline-size;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
   max-width: 860px;
   margin: 0 auto;
   padding: 0 0 18px;
@@ -636,7 +640,10 @@
   outline: 2px solid color-mix(in srgb, var(--aips-primary) 34%, transparent);
   outline-offset: 1px;
 }
-.aips-settings-root select { cursor: pointer; }
+.aips-settings-root select {
+  appearance: auto;
+  cursor: pointer;
+}
 
 .aips-settings-topbar {
   position: sticky;

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>EchoMusic 设置弹窗布局回归测试</title>
+<link rel="stylesheet" href="../plugin/style.css">
+<style>
+  /* 模拟宿主的纵向 flex 容器与表单样式重置。普通块级容器无法复现宽度塌缩。 */
+  .plugin-settings-content { display: flex; flex-direction: column; }
+  select { appearance: none; }
+</style>
+<div class="plugin-settings-content">
+  <div class="aips-settings-root">
+    <div class="aips-settings-topbar">
+      <div class="aips-settings-heading">
+        <h2>歌单整理设置</h2>
+        <button class="aips-btn aips-btn-primary">保存设置</button>
+      </div>
+      <div class="aips-setting-tabs">
+        <button>歌单分组</button><button>分类引擎</button><button>忽略清单</button>
+      </div>
+    </div>
+    <div class="aips-settings-pane">
+      <select class="aips-input" aria-label="分组方式"><option>自动识别</option></select>
+    </div>
+  </div>
+</div>
+<output></output>
+<script>
+  const host = document.querySelector('.plugin-settings-content');
+  const panel = document.querySelector('.aips-settings-root');
+  const errors = [];
+  for (const width of [320, 480, 590]) {
+    host.style.width = width + 'px';
+    if (panel.offsetWidth !== host.clientWidth || panel.scrollWidth > panel.clientWidth) {
+      errors.push(width + 'px 弹窗下的面板宽度异常');
+    }
+  }
+  if (getComputedStyle(panel.querySelector('select')).appearance === 'none') {
+    errors.push('下拉箭头不可见');
+  }
+  document.querySelector('output').textContent = errors.join('。') || 'PASS';
+  if (errors.length) throw new Error(errors.join('。'));
+</script>
+</html>
